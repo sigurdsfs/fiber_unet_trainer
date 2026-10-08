@@ -45,6 +45,16 @@ def _validate_normalization(data_cfg: dict[str, Any]) -> None:
 _VALID_TILE_SAMPLING = {"static", "weighted"}
 
 
+def _validate_folds(data_cfg: dict[str, Any]) -> None:
+    n = data_cfg.get("n_folds")
+    if n is None:
+        return
+    if int(n) < 3:
+        raise ValueError("data.n_folds must be >= 3 (test, validation and train folds).")
+    if not 0 <= int(data_cfg.get("fold", 0)) < int(n):
+        raise ValueError(f"data.fold must be in [0, {int(n) - 1}].")
+
+
 def _validate_sampling(data_cfg: dict[str, Any]) -> None:
     mode = data_cfg.get("tile_sampling", "static")
     if mode not in _VALID_TILE_SAMPLING:
@@ -137,6 +147,13 @@ class DataConfig:
         default_factory=lambda: {"train": 0.7, "val": 0.15, "test": 0.15}
     )
     seed: int = 42
+
+    # K-fold cross-validation. null (default) = the single seeded split above. With
+    # n_folds = K the seeded shuffle is dealt into K folds; fold `fold` is the TEST set,
+    # the next fold (fold + 1 mod K) is VALIDATION, the rest train - `split` is ignored.
+    # Sweeping data.fold over 0..K-1 makes every image a test image exactly once.
+    n_folds: int | None = None
+    fold: int = 0
     min_foreground_fraction: float = 0.0
     keep_empty_probability: float = 1.0
     num_workers: int = 4
@@ -525,6 +542,7 @@ def load_config(path: str | Path) -> AppConfig:
 
     _validate_normalization(data_cfg)
     _validate_sampling(data_cfg)
+    _validate_folds(data_cfg)
     _validate_loss((raw.get("train", {}) or {}).get("loss", {}) or {})
     _validate_auto_tune(raw.get("train", {}) or {})
     _validate_inference(raw.get("inference", {}) or {})

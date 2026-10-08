@@ -48,7 +48,9 @@ FIXED_STEPS = 99
 HYST_LOWS = np.round(np.arange(0.05, 0.951, 0.05), 3)
 HYST_HIGHS = np.round(np.arange(0.05, 0.9951, 0.005), 4)
 REFERENCE_MODE = "fixed-untuned"
-REPORT_METRICS = ["dice", "precision", "recall", "iou", "tol_f1", "cldice"]
+REPORT_METRICS = ["dice", "precision", "recall", "iou", "tol_f1", "cldice",
+                  "obj_f1", "obj_precision", "obj_recall", "obj_false_per_image",
+                  "obj_pieces_per_fibre"]
 
 
 def _ridge_response(prob: np.ndarray, cfg) -> np.ndarray:
@@ -152,11 +154,28 @@ def evaluate_modes(cfg, model, device, params: dict, *, split: str = "test"):
         frames[mode] = df
         stats = metrics_from_counts(df.tp.sum(), df.fp.sum(), df.fn.sum(), a, b)
         stats = {k: float(v) for k, v in stats.items()}
+        stats.update(pooled_object_stats(df))
         for k in ("tol_f1", "cldice"):
             if k in df:
                 stats[f"mean_{k}"] = float(df[k].mean())
         pooled[mode] = stats
     return frames, pooled
+
+
+def pooled_object_stats(df: pd.DataFrame) -> dict:
+    """Dataset-level fibre detection scores from per-image object counts (summed first)."""
+    if "obj_gt" not in df:
+        return {}
+    gt, found, pred, real = (float(df[c].sum()) for c in ("obj_gt", "obj_found", "obj_pred", "obj_real"))
+    eps = 1e-8
+    p, r = real / (pred + eps), found / (gt + eps)
+    return {
+        "obj_precision": p,
+        "obj_recall": r,
+        "obj_f1": 2 * p * r / (p + r + eps),
+        "obj_false_per_image": (pred - real) / max(len(df), 1),
+        "obj_pieces_per_fibre": float(df["obj_fragments"].sum()) / (found + eps),
+    }
 
 
 def embed_in_checkpoint(checkpoint: str | Path, tuned: dict) -> None:

@@ -1,0 +1,16 @@
+arm,full,pruned,removed,change,rank_full,rank_pruned
+00 baseline,0.6677,0.693,0.5862,0.0253,15,12
+05 tiles-keep-all-empty,0.673,0.6755,0.6643,0.0026,14,15
+01 loss-balanced,0.6814,0.6888,0.6615,0.0075,13,14
+02 data-50nm,0.6877,0.6928,0.662,0.0051,12,13
+06 patch-768,0.6965,0.702,0.6816,0.0054,11,10
+03 loss-no-cldice,0.701,0.6958,0.7149,-0.0052,10,11
+11 hardneg+patch768+no-cldice+50nm,0.7069,0.7066,0.7086,-0.0003,9,8
+04 sampling-hardneg,0.7084,0.709,0.7065,0.0006,8,7
+07 hardneg+patch768,0.7086,0.7054,0.7162,-0.0032,7,9
+08 hardneg+no-cldice,0.7098,0.7183,0.6866,0.0086,6,5
+09 patch768+no-cldice,0.7114,0.7115,0.71,0.0001,5,6
+14 hardneg+patch1024+no-cldice,0.7229,0.7267,0.7139,0.0037,4,1
+13 hardneg+patch1024+no-cldice+cosine60,0.7231,0.7224,0.7253,-0.0007,3,2
+10 hardneg+patch768+no-cldice,0.7249,0.7198,0.738,-0.0051,2,3
+12 hardneg+patch768+no-cldice+cosine60,0.7281,0.7198,0.7495,-0.0083,1,4

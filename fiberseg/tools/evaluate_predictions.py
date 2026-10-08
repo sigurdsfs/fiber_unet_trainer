@@ -19,6 +19,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from scipy import ndimage as ndi
 from skimage.morphology import skeletonize
 
 from ..config import load_config
@@ -29,8 +30,15 @@ FIELDNAMES = [
     "accuracy", "precision", "recall", "specificity",
     "dice", "iou", "tversky", "f2",
     "tol_precision", "tol_recall", "tol_f1", "cldice",
+    "obj_precision", "obj_recall", "obj_f1",
+    "obj_gt", "obj_found", "obj_pred", "obj_real", "obj_fragments",
     "tp", "fp", "fn", "tn",
 ]
+
+# Fibre-level (object) detection: a fibre/object counts when at least this fraction of
+# its centreline lies inside the other mask (grown by the tolerance radius).
+OBJECT_MIN_COVERAGE = 0.5
+_EIGHT = np.ones((3, 3), dtype=bool)
 
 # Pixel radius for the tolerance-aware metrics (tol_*). Fibers are only a few pixels
 # wide, so a 1-2 px disagreement in where the annotator drew the edge - well within
@@ -81,8 +89,10 @@ def tolerance_metrics(
                      offset-tolerant: a thin fiber drawn a couple of px off puts its
                      skeleton outside the other mask. Use tol_f1 for offset tolerance.
     """
-    tol_precision = float((_distance_to(targ)[pred] <= tolerance_px).sum()) / (pred.sum() + eps)
-    tol_recall = float((_distance_to(pred)[targ] <= tolerance_px).sum()) / (targ.sum() + eps)
+    near_targ = _distance_to(targ) <= tolerance_px
+    near_pred = _distance_to(pred) <= tolerance_px
+    tol_precision = float(near_targ[pred].sum()) / (pred.sum() + eps)
+    tol_recall = float(near_pred[targ].sum()) / (targ.sum() + eps)
     tol_f1 = 2 * tol_precision * tol_recall / (tol_precision + tol_recall + eps)
 
     skel_pred = skeletonize(pred)
@@ -96,6 +106,66 @@ def tolerance_metrics(
         "tol_recall": tol_recall,
         "tol_f1": tol_f1,
         "cldice": cldice,
+        **object_metrics(pred, targ, skel_pred, skel_targ, near_pred, near_targ, eps=eps),
+    }
+
+
+def _centreline_coverage(mask, skel, near_other):
+    """Per connected component of `mask` (8-connectivity): the fraction of its centreline
+    pixels that fall inside `near_other`. Returns (labels, n_components, coverage[n])."""
+    labels, n = ndi.label(mask, structure=_EIGHT)
+    if n == 0:
+        return labels, 0, np.zeros(0)
+    lab = labels[skel]
+    total = np.bincount(lab, minlength=n + 1)[1:].astype(np.float64)
+    hit = np.bincount(lab, weights=near_other[skel].astype(np.float64), minlength=n + 1)[1:]
+    return labels, n, hit / np.maximum(total, 1.0)
+
+
+def object_metrics(pred, targ, skel_pred, skel_targ, near_pred, near_targ,
+                   min_coverage: float = OBJECT_MIN_COVERAGE, eps: float = 1e-8) -> dict[str, float]:
+    """Fibre-level detection metrics: fibres are counted, not pixels.
+
+    Objects are 8-connected components. A ground-truth fibre is FOUND when at least
+    `min_coverage` of its centreline lies inside the prediction grown by the tolerance
+    radius (`near_pred`); a predicted object is REAL when at least `min_coverage` of its
+    centreline lies inside the ground truth grown likewise (`near_targ`). Centreline vs
+    AREA, so a width disagreement costs nothing and a thick fibre is not penalised; the
+    tolerance only forgives a small sideways offset on thin fibres.
+
+    * obj_recall = found / labelled fibres,  obj_precision = real / predicted objects.
+    * obj_gt/obj_found/obj_pred/obj_real are the raw counts - sum them over images and
+      recompute the ratios for a dataset-level score (per-image ratios are undefined on
+      images without fibres). obj_pred - obj_real is the number of false objects.
+    * obj_fragments: predicted objects overlapping the found fibres; divided by obj_found
+      it is the mean number of pieces a found fibre is predicted in (1.0 = unbroken).
+
+    Limitation: touching or crossing fibres form ONE component and count as one object.
+    """
+    gt_labels, n_gt, cov_gt = _centreline_coverage(targ, skel_targ, near_pred)
+    pred_labels, n_pred, cov_pred = _centreline_coverage(pred, skel_pred, near_targ)
+    found = cov_gt >= min_coverage
+    real = cov_pred >= min_coverage
+
+    fragments = 0
+    if found.any() and n_pred:
+        both = (gt_labels > 0) & (pred_labels > 0)
+        pairs = np.unique(gt_labels[both].astype(np.int64) * (n_pred + 1) + pred_labels[both])
+        pieces = np.bincount(pairs // (n_pred + 1), minlength=n_gt + 1)[1:]
+        fragments = int(pieces[found].sum())
+
+    n_found, n_real = int(found.sum()), int(real.sum())
+    precision = n_real / (n_pred + eps)
+    recall = n_found / (n_gt + eps)
+    return {
+        "obj_precision": precision,
+        "obj_recall": recall,
+        "obj_f1": 2 * precision * recall / (precision + recall + eps),
+        "obj_gt": float(n_gt),
+        "obj_found": float(n_found),
+        "obj_pred": float(n_pred),
+        "obj_real": float(n_real),
+        "obj_fragments": float(fragments),
     }
 
 

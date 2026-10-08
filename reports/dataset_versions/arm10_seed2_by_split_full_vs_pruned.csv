@@ -1,0 +1,7 @@
+split,test_set,dice,precision,recall,n_images
+train,full,0.8418,0.8234,0.861,207.0
+train,pruned,0.8546,0.8335,0.8768,179.0
+validation,full,0.7211,0.7468,0.6971,44.0
+validation,pruned,0.7229,0.7504,0.6975,33.0
+test,full,0.7254,0.7843,0.6748,45.0
+test,pruned,0.7142,0.7659,0.669,34.0

@@ -264,8 +264,17 @@ def find_pairs(cfg: DataConfig) -> list[Pair]:
 
     pairs: list[Pair] = []
 
+    n_folds = getattr(cfg, "n_folds", None)
     for i, (img, mask) in enumerate(pairs_raw):
-        if i < n_train:
+        if n_folds:
+            k = i % n_folds
+            if k == cfg.fold:
+                split = "test"
+            elif k == (cfg.fold + 1) % n_folds:
+                split = "val"
+            else:
+                split = "train"
+        elif i < n_train:
             split = "train"
         elif i < n_train + n_val:
             split = "val"

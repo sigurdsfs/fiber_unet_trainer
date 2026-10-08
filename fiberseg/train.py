@@ -344,7 +344,11 @@ def _run_single_training(cfg: AppConfig):
         experiment_name=cfg.mlflow.experiment_name,
         run_name=run_name,
         tracking_uri=cfg.mlflow.tracking_uri,
-        tags={**cfg.mlflow.tags, "seed": str(_training_seed(cfg))},
+        tags={
+            **cfg.mlflow.tags,
+            "seed": str(_training_seed(cfg)),
+            **({"fold": str(cfg.data.fold)} if cfg.data.n_folds else {}),
+        },
     )
 
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
