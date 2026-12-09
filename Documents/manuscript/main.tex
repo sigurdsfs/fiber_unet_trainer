@@ -1,0 +1,247 @@
+\documentclass[10pt]{article}
+\usepackage[a4paper,margin=2.2cm]{geometry}
+\usepackage{fontspec}
+\setmainfont{Liberation Serif}
+\setsansfont{Liberation Sans}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage[numbers,super,sort&compress]{natbib}
+\usepackage[hidelinks]{hyperref}
+\usepackage{caption}
+\captionsetup{font=small,labelfont=bf,labelsep=period}
+\usepackage{setspace}
+\setstretch{1.12}
+\usepackage{titlesec}
+\titleformat{\section}{\large\bfseries\sffamily}{}{0pt}{}
+\titleformat{\subsection}{\normalsize\bfseries\sffamily}{}{0pt}{}
+\titleformat{\paragraph}[runin]{\normalsize\bfseries}{}{0pt}{}[.]
+\newcommand{\todo}[1]{\textcolor{red}{[#1]}}
+\newcommand{\ci}[2]{(95\% CI #1 to #2)}
+
+\begin{document}
+
+\begin{flushleft}
+{\LARGE\bfseries\sffamily Decision rules and training data, not network capacity, limit deep-learning detection of airborne fibres in scanning electron micrographs\par}
+\vspace{10pt}
+{\large \todo{Author names}\textsuperscript{1}\par}
+\vspace{4pt}
+{\small \textsuperscript{1}National Research Centre for the Working Environment (NFA), Lers\o{} Parkall\'e 105, 2100 Copenhagen \O, Denmark.\\
+Correspondence: \todo{e-mail}\par}
+\end{flushleft}
+
+\begin{abstract}
+\noindent Counting airborne fibres on filter samples by scanning electron microscopy (SEM) underpins asbestos exposure assessment but remains manual, slow and operator dependent. We developed and systematically evaluated a convolutional segmentation pipeline for fibres in SEM micrographs of air-filter samples, using 505 hand-labelled images (4,805 fibres; median 0.29\% fibre pixels per image) acquired at 15--52\,nm per pixel. Because pixel-overlap scores do not measure counting performance, we introduce a centreline-based fibre-level evaluation that classifies every predicted object as a match, split piece, merge, partial or phantom detection, and we evaluate on full images with five-fold cross-validation and paired bootstrap confidence intervals. Across 135 training runs (about 1,440 hours of training), three findings emerged. First, the rule that converts probabilities into a mask mattered as much as the network: hysteresis thresholding tuned for fibre F1 more than halved false fibres (5.4 to 2.4 per image) and gave the largest fibre-level gain of any intervention (+0.041 fibre F1) without changing pixel Dice. Second, controlled single-factor experiments identified hard-negative tile sampling and larger tiles as reproducible improvements, whereas a 3.7-fold larger network with microscopy-specific pre-training slightly reduced fibre F1 ($-0.020$; 95\% CI $-0.030$ to $-0.010$). Third, the final model found 76\% of fibres in the WHO counting size range with 78\% object precision; errors concentrated on short, thin fibres, and a characteristic false positive disappeared only when images containing it entered the training set. Evaluation design, decision rules and targeted data collection, rather than network capacity, should guide further development of automated fibre counting.
+\end{abstract}
+
+\section{Introduction}
+
+Inhalation of asbestos and other biopersistent mineral fibres causes mesothelioma, lung cancer and asbestosis, and asbestos remains a leading cause of occupational cancer worldwide\cite{iarc2012,furuya2018}. Exposure is assessed by drawing air through a membrane filter and counting the fibres deposited on it. Phase-contrast optical microscopy (PCOM) counts fibres longer than 5\,\textmu m, narrower than 3\,\textmu m and with an aspect ratio above 3:1\cite{who1997}, but it cannot resolve the thinnest fibres or identify their mineralogy. Analytical SEM with energy-dispersive X-ray spectroscopy (EDS), standardised in ISO~14966 and VDI~3492\cite{iso14966,vdi3492}, resolves both, at the price of long and tiring manual searches over many image fields per filter. A reliable automatic fibre finder would shorten analysis, make counts less operator dependent, and allow EDS spectra to be acquired automatically at each detected fibre.
+
+Deep learning has transformed image segmentation in microscopy\cite{ede2021}, with encoder--decoder networks of the U-Net family\cite{ronneberger2015,zhou2020} and self-configuring frameworks such as nnU-Net\cite{isensee2021} as the dominant design. Applications to airborne fibres are recent and few. Object detectors and segmentation networks have been trained on fluorescence\cite{cai2021} and phase-contrast images of simulated and real atmospheric samples\cite{yamamoto2024,iida2025}, and a first SEM study counted chrysotile on simulated filters\cite{iida2021}; a recent study counted roughly thirty published attempts over the past decade, most within the last five years\cite{lee2025}. These studies typically train on tens to a few hundred images, report one trained model per configuration and summarise performance with pixel- or detection-level scores. Whether the reported differences between models would survive another training seed, another split or another set of filters is rarely tested.
+
+Fibre counting poses specific measurement problems that make naive evaluation misleading. Fibres occupy a tiny fraction of each image, so pixel accuracy and ROC curves are dominated by background\cite{saito2015}. A fibre predicted in two pieces or merged with its neighbour can score well on pixel overlap while corrupting the count, and a single wide bundle can dominate an image's pixel score while the many thin fibres beside it are found. Metric choice, aggregation and data leakage are recognised sources of over-optimism across biomedical image analysis and machine-learning-based science\cite{maierhein2024,reinke2024,kapoor2023}, and small test sets give wide error bars\cite{varoquaux2018}.
+
+Here we report the development of a fibre segmentation pipeline for SEM micrographs of air-filter samples, organised as a sequence of controlled experiments rather than a search for a single best number. We (i) define a fibre-level evaluation that matches labelled and predicted fibres by their centrelines and classifies every error by type, (ii) show that the decision rule applied to the network's probabilities is a first-order design choice, (iii) test candidate training changes one at a time with repeated seeds and paired confidence intervals, (iv) compare recipes, network capacity and decision rules on 505 images with five-fold cross-validation, and (v) analyse which fibres and images remain difficult. Every number in this article is computed on full images that the scoring model never saw during training or tuning.
+
+\section{Results}
+
+\subsection{A sparse, heterogeneous image set}
+
+The data set comprises 505 grayscale SEM micrographs of air-filter samples with hand-drawn binary fibre masks (Fig.~\ref{fig:data}a,b). Images were acquired over several campaigns, instruments and settings: pixel size ranged from 15.0 to 52.4\,nm (median 25.0\,nm; 400 images at 15--34\,nm and 105 at 37--52\,nm; Fig.~\ref{fig:data}c), images were up to 46\,megapixels (median 22), and the file names of 301 images record accelerating voltages of 10--20\,kV and, for 221, beam currents of 0.05--0.4\,nA (Fig.~\ref{fig:data}f). The labels contain 4,805 fibres (8-connected mask components), with a median of 5 fibres per image (interquartile range 3--11; maximum 81; Fig.~\ref{fig:data}d). Fibres are extremely sparse: in the median image only 0.29\% of pixels are fibre (Fig.~\ref{fig:data}e), and the background contains filter pores, particle agglomerates, scratches and charging artefacts that resemble thin bright structures.
+
+The set grew in two stages. An original set of 296 images was found to contain near-duplicate fields of view that could fall into different splits; removing 50 images left 246 (the ``original'' set), to which 259 newly labelled images were later added (the ``added'' set). The two stages differ in pixel-size distribution (Fig.~\ref{fig:data}c) and in imaging conditions, which we exploit below.
+
+\begin{figure}[p]
+\centering
+\includegraphics[width=\textwidth]{figures/Fig1_data.pdf}
+\caption{\textbf{SEM fibre data set.} \textbf{a}, Representative micrograph of an air-filter sample (capillary-pore membrane with pores, particle agglomerates and fibres). \textbf{b}, The same image with its hand-drawn fibre mask (red); the inset magnifies the boxed region. Scale bars, 10\,\textmu m. \textbf{c}, Pixel size of the 505 images, stacked by set (original 246, after removal of duplicates; added 259). \textbf{d}, Labelled fibres (8-connected mask components) per image. \textbf{e}, Fraction of fibre pixels per image (log scale); dashed line, median. \textbf{f}, Accelerating voltage and beam current, where recorded in the file name (circle area $\propto$ number of images; squares, voltage recorded without current).}
+\label{fig:data}
+\end{figure}
+
+\subsection{Pipeline and fibre-level evaluation}
+
+All models share one pipeline (Fig.~\ref{fig:pipeline}a). Each image is contrast normalised once by its 1st and 99.5th intensity percentiles, cut into overlapping tiles and passed through an encoder--decoder network that outputs per-pixel logits. Tile predictions are blended with a Gaussian weight, averaged over eight flips and rotations, and converted into a binary mask by a decision rule whose parameters are tuned on validation images after training. Connected components of the mask are the predicted fibres.
+
+Pixel Dice\cite{dice1945} rewards overlap of fibre area but is indifferent to whether that area forms the right number of fibres. We therefore score fibres as objects (Fig.~\ref{fig:pipeline}b). For each labelled fibre and each predicted object we compute its morphological skeleton\cite{zhang1984} and ask what fraction of it lies within 2 pixels of the other mask. A labelled fibre is \emph{found} when at least half of its centreline is covered; a predicted object is \emph{real} when at least half of its centreline lies on the label. Comparing centrelines rather than areas makes the measure insensitive to annotator disagreement about fibre width. Fibre precision (real/predicted objects), fibre recall (found/labelled fibres) and their harmonic mean, fibre F1, summarise detection. Every predicted object is further classified as a \emph{match} (real, and the only piece of the single fibre it lies on), a \emph{split piece} (one of several real pieces of one fibre), a \emph{merge} (lying on two or more fibres), a \emph{partial} (not real, but touching a fibre) or a \emph{phantom} (touching no fibre), and every labelled fibre that is not found is \emph{missed}. Over all 505 held-out images, the final model's 4,211 predicted objects comprised 2,627 matches, 181 split pieces, 102 merges, 101 partials and 1,200 phantoms, and it missed 1,931 of 4,805 labelled fibres (Fig.~\ref{fig:pipeline}c,d). Topological errors---splits and merges---were therefore rare compared with phantoms and missed fibres, a result that recurs below.
+
+All scores are pooled over images (counts summed before ratios are formed) and accompanied by percentile bootstrap intervals over images\cite{efron1994}; comparisons between models are paired, image by image. Model selection, early stopping and threshold tuning used only training and validation images.
+
+\begin{figure}[p]
+\centering
+\includegraphics[width=\textwidth]{figures/Fig2_pipeline_metric.pdf}
+\caption{\textbf{Pipeline and fibre-level evaluation.} \textbf{a}, Inference (top) and training (bottom) pipelines; values are those of the final recipe. \textbf{b}, Fibre-level categories. A labelled fibre is found when $\geq$50\% of its centreline lies within 2\,px of the prediction; a predicted object is real when $\geq$50\% of its centreline lies within 2\,px of the label, and lies on a labelled fibre when it covers $\geq$10\% of that fibre's centreline. \textbf{c}, Full-image example from a held-out fold, coloured by category (colours as in b). Scale bar, 10\,\textmu m. \textbf{d}, Totals over all 505 held-out images for the final model (U-Net++, SE-ResNet-152, tuned hysteresis).}
+\label{fig:pipeline}
+\end{figure}
+
+\subsection{The decision rule matters as much as the network}
+
+A network's sigmoid output must be turned into a mask before fibres can be counted, and the conventional fixed threshold of 0.5 is arbitrary. For the final model we compared three rules on the same held-out probability maps (Fig.~\ref{fig:rule}): a fixed threshold of 0.5, a fixed threshold tuned on validation images, and hysteresis thresholding\cite{canny1986}, which keeps pixels above a low threshold only if they connect to a seed above a high threshold, combined with a ``flood guard'' that re-thresholds components that grow implausibly far beyond their seeds (Methods). Both tuned rules were selected to maximise pooled validation fibre F1.
+
+The three rules gave the same pixel Dice (0.713, 0.704 and 0.707) but very different counts. Relative to the fixed threshold of 0.5, tuned hysteresis reduced phantom fibres from 5.4 to 2.4 per image ($-3.0$ \ci{$-3.4$}{$-2.6$}), raised fibre precision from 0.58 to 0.69 at a recall cost of 0.02, increased fibre F1 by 0.041 \ci{0.031}{0.050} and reduced the mean absolute count error by 1.6 fibres per image \ci{1.1}{2.2} (Fig.~\ref{fig:rule}d). A tuned fixed threshold captured only part of this: it removed fewer phantoms ($-1.4$ per image) and left fibre F1 unchanged ($+0.004$; 95\% CI $-0.003$ to 0.011), because raising a single threshold enough to suppress weak false objects also erodes weak true fibres. Hysteresis avoids this trade-off by requiring each object to contain at least one confident pixel, which removes low-confidence particle edges while keeping the faint ends of real fibres (Fig.~\ref{fig:rule}a--c).
+
+The criterion used to tune the rule mattered as much as the rule. Tuned for pixel Dice or for the Tversky index used in the loss, the fixed threshold moved to the opposite end of the precision--recall trade-off, producing 7.0 and 10.0 phantoms per image and lower fibre F1 (0.584 and 0.547) than the untuned threshold (Fig.~\ref{fig:rule}e). Tuning objectives that ignore objects can therefore make counting worse while appearing to optimise segmentation. In the controlled experiments on the smaller proxy network (below), the same pattern held: tuning a fixed threshold and switching to hysteresis left pixel Dice unchanged (0.666, 0.667 and 0.668) while moving precision and recall in opposite directions (Fig.~\ref{fig:dev}b).
+
+\begin{figure}[p]
+\centering
+\includegraphics[width=\textwidth]{figures/Fig3_decision_rule.pdf}
+\caption{\textbf{The decision rule matters as much as the network.} \textbf{a}, Fibre probability of the final model on a region of a held-out image. Scale bar, 5\,\textmu m. \textbf{b}, Fixed threshold 0.5: an elongated particle (centre left) and several faint edges become false fibres. \textbf{c}, Tuned hysteresis with flood guard on the same map: the false objects disappear and the fibres remain. Over the whole image, phantom fibres fell from 20 to 1. \textbf{d}, Pixel Dice, fibre F1 and phantom fibres per image for the three rules over all 505 held-out images (bars, pooled value; error bars, 95\% bootstrap intervals over images). \textbf{e}, Fibre precision and recall of fixed and hysteresis rules tuned on validation images for pixel Dice, for the Tversky index or for fibre F1 (error bars, 95\% CIs). Grey curves, iso-F1 lines.}
+\label{fig:rule}
+\end{figure}
+
+\subsection{Controlled single-factor development}
+
+Full-size training runs took 1--2 days each, so candidate changes were first screened on a proxy model (U-Net with an ImageNet-pre-trained ResNet-34 encoder\cite{he2016}, 24.4\,M parameters; median 7.4\,h per run). Each of 14 arms changed one factor, or a combination of factors that had individually helped, relative to a fixed baseline; every arm was trained with three seeds on the same split of the 296-image set and evaluated on its 45 test images with tuned hysteresis (Fig.~\ref{fig:dev}a). A full factorial design over even ten plausible choices would have required more than $10^5$ runs, which is why factors were tested one at a time and only the winners combined.
+
+Hard-negative tile sampling was the single most effective change. Instead of discarding most empty tiles once, the sampler draws every fibre-containing tile plus a fresh set of empty tiles each epoch, half of them chosen in proportion to their recent training loss\cite{shrivastava2016}, so that the network repeatedly sees the background structures it currently mistakes for fibres. It raised test Dice by 0.040 \ci{0.012}{0.076}. Larger tiles (768 instead of 512\,px; $+0.028$; 95\% CI $-0.001$ to 0.064) and removing the soft-clDice topology term\cite{shit2021} ($+0.032$; 95\% CI $-0.005$ to 0.078) helped individually but with intervals touching zero, and the combination of all three (arm 10) gave $+0.056$ \ci{0.019}{0.104}. That clDice, designed to preserve thin tubular structures, did not help is consistent with the scarcity of split and merged fibres in Fig.~\ref{fig:pipeline}d. Balancing the Tversky weights ($\alpha=\beta$), resampling all images to 50\,nm per pixel and keeping all empty tiles produced no detectable gain, and a cosine learning-rate schedule (arm 12, $+0.059$) or 1,024-px tiles (arms 13 and 14) added nothing distinguishable to arm 10. The successful arms were also more reproducible: the seed-to-seed standard deviation of test Dice fell from 0.042 for the baseline to 0.002 for arm 10. Along the development path (Fig.~\ref{fig:dev}b), precision rose from 0.64 to 0.78, while recall, first lowered by threshold tuning, recovered to 0.68.
+
+Because the duplicates were discovered after this study, we re-scored all 15 arms on the 34 test images that survived de-duplication. Model ranks were preserved (Spearman $\rho=0.93$; largest change in Dice 0.025, for the baseline; Fig.~\ref{fig:dev}c), so the leakage had not altered which changes worked. All arms overfitted to a similar extent: training-image Dice was 0.80--0.84 against 0.69--0.73 on test images, with a corresponding gap in fibre F1 (Fig.~\ref{fig:dev}d).
+
+\begin{figure}[p]
+\centering
+\includegraphics[width=\textwidth]{figures/Fig4_controlled_development.pdf}
+\caption{\textbf{Controlled single-factor development on the proxy network.} \textbf{a}, Left, factors changed by each arm relative to arm 00 (filled dots; ``clDice removed'' means the topology loss term was switched off). Centre, change in test Dice relative to arm 00 with 95\% paired bootstrap intervals over the 45 test images (filled, interval excludes zero). Right, test Dice of each seed (dots) and their mean (diamonds). All arms: U-Net, ResNet-34, 296-image set, three seeds, tuned hysteresis. \textbf{b}, Development path: each step adds a change on top of the previous one (mean of three seeds; small dots, individual seeds). \textbf{c}, Test Dice of the 15 arms on all 45 test images against the 34 test images that remained after removal of near-duplicate images. \textbf{d}, Train, validation and test scores of six arms (best seed by validation Dice) for pixel Dice and fibre F1.}
+\label{fig:dev}
+\end{figure}
+
+\subsection{Cross-validated comparison on 505 images}
+
+After de-duplication we switched to five-fold cross-validation by image, so that every image is scored by a model that never saw it, and first ran a second round of single-factor tests on the 246-image set: three alternative losses (BCE + Dice, a more recall-weighted Tversky index, an added focal BCE term\cite{lin2017}), three learning-rate settings, two early-stopping rules and a DeepLabV3+ decoder\cite{chen2018} at two output strides, each compared with the winning recipe (``C'': hard negatives, 768-px tiles, no clDice) on the same 148 held-out images. None improved fibre F1: seven arms were significantly worse, the rest were indistinguishable from C, and nine produced significantly more phantom fibres (Fig.~\ref{fig:cv}a). Recipe C was therefore carried forward.
+
+On all 505 images (Fig.~\ref{fig:cv}b,c), recipe C improved pixel Dice over the baseline by 0.025 \ci{0.009}{0.045} and reduced phantoms by 0.9 per image, but its fibre F1 gain was small and uncertain ($+0.007$; 95\% CI $-0.003$ to 0.018). Computing the Tversky term of the loss over the whole batch instead of tile by tile (``C + batch Tversky'') removes the near-constant loss that empty tiles otherwise contribute and penalises false positives on them. It shifted the operating point sharply towards precision---phantoms fell by 1.5 per image \ci{$-1.8$}{$-1.3$} and fibre precision rose by 0.106---but recall fell by 0.082, leaving fibre F1 unchanged ($-0.002$; 95\% CI $-0.013$ to 0.009). The phantom reduction was largest on the coarse 37--52\,nm images ($-4.3$ per image), where false fibres were most frequent (Fig.~\ref{fig:cv}f). When thresholds were tuned for fibre F1 instead of Dice, recipe C and C + batch Tversky converged on similar operating points (fibre F1 0.661 and 0.662); the latter was the best model overall, with fibre F1 0.662 \ci{0.648}{0.675} and pixel Dice 0.725.
+
+To test whether capacity was limiting, we trained a 3.7-fold larger network---U-Net++\cite{zhou2020} with a squeeze-and-excitation ResNet-152 encoder\cite{hu2018} pre-trained on the MicroNet microscopy corpus\cite{stuckner2022} (90.3\,M parameters)---with the same recipe, folds and images (median 30\,h per fold). It did not improve on the proxy: paired over all 505 images and with both models tuned for fibre F1, fibre F1 was lower by 0.020 \ci{$-0.030$}{$-0.010$} and pixel Dice by 0.018 \ci{$-0.042$}{0.006}, and the proxy was better or equal in every fold (Fig.~\ref{fig:cv}d). The result did not depend on threshold tuning; at a fixed threshold of 0.5 the two models had equal Dice ($-0.003$; 95\% CI $-0.026$ to 0.022). An earlier backbone sweep, which favoured SE-ResNet-152 among MicroNet-pre-trained encoders, had used a single seed and an evaluation that averaged Dice per batch of eight tiles; because only 49\% of test batches contained any fibre and empty batches scored zero, that metric could not exceed about 0.49 and was dominated by batch composition (Supplementary Fig.~\ref{fig:s1}).
+
+\begin{figure}[p]
+\centering
+\includegraphics[width=\textwidth]{figures/Fig5_crossvalidated.pdf}
+\caption{\textbf{Cross-validated comparison.} \textbf{a}, Second round of single-factor tests on the de-duplicated 246-image set (five-fold, folds 0--2, 148 held-out images): change in fibre F1 and in phantom fibres per image relative to recipe C (95\% paired bootstrap intervals; blue, better; vermilion, worse; grey, not distinguishable). \textbf{b}, Fibre precision and recall of the baseline (A), recipe C, C + batch Tversky and the full-size model on all 505 images, with hysteresis tuned for Dice (circles) or fibre F1 (diamonds); arrows connect the two tunings of one model. \textbf{c}, Phantom and missed fibres per image (Dice-tuned rule). \textbf{d}, Fibre F1 per held-out fold for the proxy and the full-size network trained with the same recipe on the same folds; title, paired difference over all 505 images with 95\% CI. \textbf{e}, Final model by image set (error bars, 95\% CIs). \textbf{f}, Effect of batch-pooled Tversky (C + batch Tversky minus C) on phantoms and fibre recall by subgroup (number of images in brackets).}
+\label{fig:cv}
+\end{figure}
+
+\subsection{What remains difficult}
+
+Per-image performance of the final model was broad (median Dice 0.71, interquartile range 0.56--0.83; Fig.~\ref{fig:examples}a). It correlated only weakly with the fibre fraction of the image (Spearman $\rho=0.32$; Fig.~\ref{fig:examples}b) and with pixel size ($\rho=-0.16$), but differed systematically between sample series, whose median Dice ranged from 0.58 to 0.89 (Fig.~\ref{fig:examples}c). Long fibres were traced reliably, including curved fibres and splaying bundles in heavily loaded fields (Fig.~\ref{fig:examples}d,e). Failures fell into three recurring types: wide bundles that were missed and dominated the image's pixel score even when most thin fibres were found (Fig.~\ref{fig:examples}f), elongated particles and agglomerate edges predicted as fibres (Fig.~\ref{fig:examples}g), and short fibres among large particles (Fig.~\ref{fig:examples}h).
+
+One false-positive type illustrates the role of data. Models trained on the original 246 images traced long, straight filter scratches as fibres (Fig.~\ref{fig:examples}i). After images from the same instrument series were added, every recipe---the unchanged baseline, recipe C, C + batch Tversky and the full-size network---left the same scratch unmarked and reached Dice 0.95--0.96 on this held-out image (Fig.~\ref{fig:examples}j--l). The error was removed by data, not by a modelling change, consistent with networks exploiting whatever regularities the training set allows\cite{geirhos2020}.
+
+Fibre geometry explained much of the remaining error (Fig.~\ref{fig:geometry}). Recall rose steeply with fibre length, from 0.22 \ci{0.17}{0.28} for fibres up to 1\,\textmu m to 0.70 for 5--10\,\textmu m and 0.89 \ci{0.83}{0.95} above 50\,\textmu m, and was lowest for the thinnest fibres (0.26 below 0.1\,\textmu m width). Of the 4,805 labelled fibres, 2,275 fell in the WHO counting range\cite{who1997} (length $>5$\,\textmu m, width $<3$\,\textmu m, aspect ratio $>3$); the model found 76\% of these against 45\% of the others. Among predicted objects in the same size range, 78\% were real; the 417 phantom objects in this range would be counted as fibres and therefore matter more for exposure estimates than the shorter phantoms (median phantom length 3.7\,\textmu m). Phantom objects had a lower mean probability than real ones (median 0.63 against 0.84), so a confidence-based review step could target them.
+
+\begin{figure}[p]
+\centering
+\includegraphics[width=\textwidth]{figures/Fig6_successes_failures.pdf}
+\caption{\textbf{Successes and failures on whole images.} \textbf{a}, Per-image pixel Dice of the final model on the 505 held-out images, by set; dashed line, median. \textbf{b}, Per-image Dice against the fibre pixel fraction of the label; circles mark the images in d--h. \textbf{c}, Median and interquartile range of per-image Dice for sample series with at least eight images (number of images in brackets; blue, original set; orange, added set). \textbf{d}--\textbf{h}, Whole held-out images coloured per pixel (green, found; red, false positive; blue, missed); titles give pixel Dice, fibres found of labelled, and phantom objects. \textbf{d},\textbf{e}, Successes. \textbf{f}, A wide branching bundle is missed while most thin fibres are found. \textbf{g}, Elongated particles and agglomerate edges called fibres. \textbf{h}, Short fibres among large particles. \textbf{i}--\textbf{l}, A held-out image with a straight filter scratch, predicted by a model trained on the 246 original images (i) and by three recipes and the full-size network trained on all 505 images (j--l). Scale bars, 10\,\textmu m.}
+\label{fig:examples}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/Fig7_fibre_geometry.pdf}
+\caption{\textbf{Detection by fibre geometry (final model, 4,805 labelled fibres in 505 held-out images).} \textbf{a},\textbf{b}, Fibre recall by skeleton length and by mean width (area/length). Bars, pooled recall; error bars, 95\% intervals from a bootstrap over images; numbers, fibres per bin. Light bars in a, fibres up to 5\,\textmu m. \textbf{c}, Recall over length and width (bins with at least 10 fibres); dashed box, WHO counting range (length $>5$\,\textmu m, width $<3$\,\textmu m). \textbf{d}, Labelled fibres and predicted objects within the WHO size range (aspect ratio $>3$ also required), by outcome.}
+\label{fig:geometry}
+\end{figure}
+
+\section{Discussion}
+
+We set out to build a fibre segmentation model for SEM filter images and, in doing so, measured which development choices matter. Three conclusions generalise beyond our specific network.
+
+First, the decision rule is part of the model. Converting probabilities into objects with tuned hysteresis gave the largest fibre-level improvement of any change we made, larger than any training recipe and opposite in sign to the increase in network capacity, while leaving pixel Dice untouched. Equally, tuning a threshold for pixel Dice or for the training loss's own Tversky index moved the model in the wrong direction for counting. Studies that report models at a fixed threshold of 0.5, or tune thresholds for a pixel score, may therefore under- or over-state their models' counting performance by margins comparable to the differences between architectures. Because a tuned rule is embedded with each checkpoint and depends only on validation data, it adds no inference cost.
+
+Second, evaluation design determined which conclusions were possible. Pooled pixel Dice hid the fact that most remaining errors were phantoms and missed short fibres rather than broken or merged ones, which explains why a topology-preserving loss\cite{shit2021} did not help here. An earlier per-batch Dice average had an achievable maximum near 0.49 and made a single-seed backbone comparison look decisive; repeated seeds showed that run-to-run spread of the baseline (s.d.\ 0.042) was as large as most single-factor effects; and near-duplicate images that could fall into different splits were found only once results were inspected image by image. Fibre-level metrics, full-image evaluation, image-level cross-validation and paired intervals are inexpensive relative to training, and we recommend them as defaults for this application, in line with general guidance on validation metrics and leakage\cite{maierhein2024,reinke2024,kapoor2023}.
+
+Third, the bottleneck is data rather than capacity. A 3.7-fold larger network with microscopy-specific pre-training\cite{stuckner2022} and a longer schedule slightly reduced fibre F1, every recipe showed a similar gap of about 0.11 Dice between training and test images, and performance differed more between sample series than between models. The clearest single improvement in false positives---scratches no longer traced as fibres---came from adding images that contained them, with no change to the recipe. This argues for targeted labelling of the failure types identified here (wide bundles, short and thin fibres, fibre-like particles, under-represented series) and for active selection of images on which the current model is uncertain, rather than for larger networks.
+
+The final model finds three quarters of WHO-range fibres with a similar object precision. This is not yet sufficient for unsupervised regulatory counting, but it is a plausible basis for assisted counting, in which the model proposes fibres, an analyst confirms or rejects them, and confirmed fibres are passed directly to EDS acquisition. The lower confidence of phantom objects suggests that a confidence-ranked review could remove many false positives with little analyst time, and the per-category error breakdown provides a direct measure of how much review a given filter requires.
+
+Our study has limitations. Labels were drawn by \todo{one/several} annotator(s), and we have not measured inter-annotator agreement, which sets an upper bound on achievable scores; disagreement about fibre ends and bundle boundaries is likely to depress recall for short fibres in particular. Folds were formed by image, not by filter sample, so images of the same filter may appear in training and test folds; scores may therefore be optimistic for entirely new samples, and sample-level cross-validation is an obvious next step. Fibre objects are connected components, so touching or crossing fibres count as one object; WHO counting rules for bundles and split fibres were not implemented. Pixel size and acquisition settings varied and were not recorded for every image. Finally, we did not assess mineral identification: the model finds fibres, and asbestos must still be confirmed by EDS.
+
+In summary, systematic, leakage-aware evaluation at the level of counted fibres changed which development directions looked promising. For airborne fibre counting by SEM, effort is better spent on decision rules, evaluation and the composition of the training data than on network size.
+
+\section{Methods}
+
+\paragraph{Images and labels} The data set consists of 505 grayscale SEM micrographs of air-filter samples, stored as TIFF files, with binary masks in which fibre pixels are non-zero. Images originate from \todo{sampling campaigns, filter type and coating, SEM instruments and detector}. Masks were drawn by hand by \todo{annotators and protocol}. Pixel sizes were read from the file name where present and otherwise supplied by the operator. An initial set of 297 image--mask pairs (296 used; one lacked a mask) was used for the controlled study; after near-duplicate fields of view were identified, 50 images were removed (246 remaining), and 259 newly labelled images were added to give the 505-image set. File names record accelerating voltage for 301 images and beam current for 221.
+
+\paragraph{Splits} For the controlled study, images were split 70/15/15\% into training, validation and test sets by a seeded shuffle of image names (207/44/45 images). All later studies used five-fold cross-validation: images were shuffled with a fixed seed (42) and dealt into five folds; for fold $k$, fold $k$ is the test set, fold $k{+}1$ (mod 5) the validation set and the remaining three folds the training set. Fold assignment was identical for all arms of a study, so every image has one held-out prediction per arm and arms can be compared image by image. Splitting is by image; tiles from one image never occur in two sets.
+
+\paragraph{Pre-processing and tiling} Each image was normalised once at full resolution by clipping to its 1st and 99.5th intensity percentiles and rescaling to $[0,1]$, which is robust to the bright outlier pixels typical of SEM charging. The grayscale channel was replicated to three channels and standardised with ImageNet channel statistics, as expected by the pre-trained encoders. Images were tiled with a sliding window (baseline 512\,px tiles at 384\,px stride; recipe C 768\,px tiles at 576\,px stride); the last row and column of tiles were aligned to the image edge.
+
+\paragraph{Tile sampling} A tile was positive if at least 0.1\% of its pixels were fibre. In the baseline (``static'') sampler, empty tiles were kept with probability 0.25 once, before training. In the hard-negative (``weighted'') sampler, all tiles were retained and each epoch drew every positive tile plus $r$ times as many negative tiles, with $r$ increased linearly from 1 to 2 over the first 10 epochs. After 8 warm-up epochs, half of the negative draw was sampled with probability proportional to each tile's most recent training loss and the rest uniformly, so that negatives the model currently misclassifies are revisited while coverage of the background is preserved\cite{shrivastava2016}.
+
+\paragraph{Augmentation} Training tiles were augmented with Albumentations\cite{buslaev2020}: horizontal and vertical flips and 90$^\circ$ rotations ($p=0.5$ each), affine transforms (scale 0.75--1.35, translation $\pm$5\%, rotation $\pm$15$^\circ$; $p=0.5$), brightness and contrast changes ($\pm$0.15; $p=0.4$), Gaussian noise (s.d.\ 0.02--0.08; $p=0.3$) and Gaussian blur (kernel 3--5\,px; $p=0.2$). The wide scale range accommodates the range of pixel sizes. Validation and test tiles were not augmented.
+
+\paragraph{Networks} Networks were built with Segmentation Models PyTorch\cite{iakubovskii2019} and output raw logits. The proxy network was a U-Net\cite{ronneberger2015} with an ImageNet-pre-trained ResNet-34 encoder\cite{he2016} (24.4\,M parameters). The full-size network was a U-Net++\cite{zhou2020} with an SE-ResNet-152 encoder\cite{hu2018} initialised from MicroNet weights\cite{stuckner2022} (90.3\,M parameters). Arms G1 and G2 replaced the decoder with DeepLabV3+\cite{chen2018} at output stride 16 or 8. The backbone sweeps in Supplementary Fig.~\ref{fig:s1} used U-Net and U-Net++ with ResNet-18/34/50 encoders trained from scratch, and U-Net++ with MicroNet-pre-trained ResNet-152, SE-ResNeXt-50, DenseNet-121 and SE-ResNet-152 encoders.
+
+\paragraph{Loss} The loss was the sum of pixel-wise binary cross-entropy and a focal Tversky term\cite{salehi2017,abraham2019}, $(1-\mathrm{TI})^{\gamma}$ with $\mathrm{TI}=(\mathrm{TP}+\epsilon)/(\mathrm{TP}+\alpha\,\mathrm{FP}+\beta\,\mathrm{FN}+\epsilon)$, where TP, FP and FN are probability-weighted sums, $\alpha=0.4$, $\beta=0.7$, $\gamma=0.75$ and $\epsilon=10^{-7}$. By default TI is computed per tile and averaged; in ``batch Tversky'' the sums run over all tiles of the batch before TI is formed. In the baseline, a soft-clDice term\cite{shit2021} (5 skeletonisation iterations) was added with weight 0.25; recipe C sets this weight to zero.
+
+\paragraph{Optimisation} Networks were trained with AdamW\cite{loshchilov2019} (weight decay $10^{-4}$) at a learning rate of $2.5\times10^{-4}$ for the decoder and one tenth of that for the pre-trained encoder, in bf16 mixed precision, with batches of 8 tiles (proxy) or 6 tiles (full size). The learning rate was halved when the validation monitor had not improved for 5 epochs (minimum $10^{-6}$). Training stopped after 12 (proxy) or 20 (full size) epochs without improvement of at least $5\times10^{-4}$, or at 80 (proxy) or 400 (full size) epochs. The monitored quantity was a threshold-free soft Dice, computed from probability-weighted TP, FP and FN accumulated over the whole validation epoch, so that checkpoint selection does not depend on a not-yet-calibrated threshold; the checkpoint with the best value was kept. Training used PyTorch\cite{paszke2019} and PyTorch Lightning\cite{falcon2019} on a single NVIDIA RTX A5500 (24\,GB). In the controlled study each arm was trained with training seeds 1, 2 and 3 on the same split; cross-validated arms used one seed per fold.
+
+\paragraph{Inference} Full images were predicted with the training tile size and stride. Edge tiles were reflect padded, overlapping tile probabilities were blended with a two-dimensional Gaussian window (s.d.\ 0.125 of the tile size), and predictions were averaged over the eight dihedral transformations of each tile\cite{moshkov2020}.
+
+\paragraph{Decision rules and tuning} The fixed rule marks pixels with probability above $t$. The hysteresis rule\cite{canny1986} keeps each connected component of $\{p>t_\mathrm{low}\}$ that contains at least one pixel with $p>t_\mathrm{high}$. Because a broad region of intermediate probability attached to a single confident pixel can be kept entirely, the flood guard re-thresholds any kept component whose area exceeds $g$ times the area of its seed pixels at successively higher floors (steps of 0.05) until its sub-components no longer flood, and keeps only the seed pixels of components that still flood just below $t_\mathrm{high}$. After training, $t$, $(t_\mathrm{low}, t_\mathrm{high})$ and $g$ were selected on the validation images of the same fold by grid search (thresholds 0.05--0.95 in steps of 0.05 plus 0.97, 0.98, 0.99 and 0.995; $g\in\{\text{off},3,5,10,20,50\}$), maximising pooled validation Dice (controlled and proxy studies) or pooled validation fibre F1 (full-size model and Fig.~\ref{fig:rule}); because fibre F1 is insensitive to floods, $g$ was chosen by Dice among candidates within 0.005 fibre F1 of the best, with ``off'' winning ties. For comparisons, proxy runs were re-tuned for fibre F1 and the full-size runs for Dice and for the Tversky index from cached validation probability maps, without retraining. The tuned values are stored in each checkpoint.
+
+\paragraph{Fibre-level metric} Labelled fibres and predicted objects are 8-connected components of the respective masks. Centrelines are morphological skeletons\cite{zhang1984,vanderwalt2014}. A labelled fibre is found if at least 50\% of its centreline pixels lie within 2\,px (Euclidean distance) of the predicted mask; a predicted object is real if at least 50\% of its centreline lies within 2\,px of the label. A predicted object lies on a labelled fibre if it covers at least 10\% of that fibre's centreline, so that brushing past a neighbour is not counted as a merge. Real objects lying on exactly one fibre that has no other real piece are matches; real objects on a fibre with two or more real pieces are split pieces; real objects lying on two or more fibres are merges; non-real objects that touch a labelled fibre are partials; and the remaining objects are phantoms. Fibre precision is real/predicted objects and fibre recall found/labelled fibres. For Fig.~\ref{fig:geometry}, length is the number of skeleton pixels and width the component area divided by its length, both converted with the image's pixel size; the 505 held-out probability maps were cached in half precision, which changed one found fibre and one predicted object relative to the full-precision evaluation.
+
+\paragraph{Statistics} Unless stated otherwise, metrics are pooled: TP, FP, FN and object counts are summed over all images before ratios are formed, so that images with few fibres do not dominate. Confidence intervals are 2.5th and 97.5th percentiles of 2,000 bootstrap resamples of images\cite{efron1994} (4,000 for Fig.~\ref{fig:dev}a, 3,000 for Fig.~\ref{fig:cv}a and 1,000 for per-fibre recall, where images were resampled as clusters of fibres). Comparisons between arms are paired: the same resampled images are used for both arms. In the controlled study, per-image counts were averaged over the three seeds before bootstrapping. The re-scoring after de-duplication is summarised by the Spearman correlation of arm means. No test images were used for any selection or tuning.
+
+\paragraph{Post-processing} A grid of 243 classical post-processing pipelines (closing radius 0--2\,px; collinear gap linking up to 0, 15 or 30\,px; minimum object area 0, 0.1 or 0.5\,\textmu m$^2$; minimum elongation 0, 3 or 5; minimum mean object probability 0, 0.6 or 0.8) was applied to recipe C's held-out predictions on the de-duplicated set, chosen on validation images and confirmed on test images (Supplementary Fig.~\ref{fig:s2}). No pipeline improved test fibre F1 by more than 0.001, and post-processing was not used.
+
+\paragraph{Earlier evaluation} Before the pipeline described here, test Dice was computed per batch of 8 tiles and averaged, and the ratio $2\mathrm{TP}/(2\mathrm{TP}+\mathrm{FP}+\mathrm{FN}+\epsilon)$ of a batch without fibre pixels evaluates to 0 even for a perfect prediction. Supplementary Fig.~\ref{fig:s1}d reports the share of test batches that contain fibre, recomputed for the current 505-image test fold with the earlier tile settings; it bounds the achievable value of that metric.
+
+\paragraph{Software and reproducibility} The pipeline is configured entirely by one YAML file per experiment; all runs were logged with MLflow, including the resolved configuration, per-image test metrics and tuned thresholds. Versions: Python 3.11, PyTorch 2.11, PyTorch Lightning 2.6.1, Segmentation Models PyTorch 0.5.0, Albumentations 2.0.8, scikit-image 0.26. Figures in this article are generated by scripts that read only stored per-image results (see Code availability).
+
+\section*{Data availability}
+\todo{State availability of images, masks and per-image results.}
+
+\section*{Code availability}
+\todo{Repository URL.} Figure scripts: \texttt{reports/manuscript\_figures/}.
+
+\section*{Acknowledgements}
+\todo{Funding, annotators, instrument access.}
+
+\section*{Author contributions}
+\todo{CRediT statement.}
+
+\section*{Competing interests}
+\todo{Declaration.}
+
+{\small
+\bibliographystyle{unsrtnat}
+\bibliography{references}
+}
+
+\clearpage
+\section*{Supplementary Information}
+\setcounter{figure}{0}
+\renewcommand{\figurename}{Supplementary Fig.}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\textwidth]{figures/FigS1_backbones_metric.pdf}
+\caption{\textbf{Early backbone sweeps and the per-batch metric that scored them.} \textbf{a}, U-Net and U-Net++ with ResNet-18/34/50 encoders trained from scratch on single-channel images. \textbf{b}, U-Net++ with MicroNet-pre-trained encoders at learning rate $2.5\times10^{-4}$; *, the U-Net run also differed in loss weights and tile size. \textbf{c}, Learning rate for U-Net++ with ResNet-152. All runs (a--c) used a single seed, an earlier version of the data set and of the pipeline, and test Dice averaged per batch of eight tiles at threshold 0.5; values are comparable only within a panel. \textbf{d}, Share of test tiles and of test batches of eight tiles that contain any fibre pixel (512-px tiles, 256-px stride). Batches without fibre scored zero, so the per-batch average could not exceed about 0.49.}
+\label{fig:s1}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\textwidth]{figures/FigS2_postprocessing.pdf}
+\caption{\textbf{Classical post-processing does not improve counting.} \textbf{a}, Validation fibre F1 against phantom fibres per image for 243 post-processing pipelines applied to recipe C (de-duplicated set, five-fold, held-out predictions), coloured by the minimum mean object probability. Star, no post-processing; circle, best on validation. \textbf{b}, Validation against test fibre F1 of every pipeline. \textbf{c}, Test change relative to no post-processing for the seven pipelines ranked highest on validation (95\% paired bootstrap intervals).}
+\label{fig:s2}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\textwidth]{figures/FigS3_thresholds_capacity.pdf}
+\caption{\textbf{Tuned decision rules and per-image comparison of network size.} \textbf{a}, Hysteresis low and high thresholds selected on validation images for each fold (fibre-F1 tuning), for recipe C, C + batch Tversky and the full-size network. \textbf{b},\textbf{c}, Per-image pixel Dice and fibre F1 of the full-size network against the proxy network trained with the same recipe on the same folds (505 held-out images; diagonal, equality).}
+\label{fig:s3}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.78\textwidth]{figures/FigS4_compute.pdf}
+\caption{\textbf{Training cost.} \textbf{a}, Summed training wall-clock time of each study (number of runs in brackets). \textbf{b}, Median time per run. Total, 135 runs and about 1,440 hours.}
+\label{fig:s4}
+\end{figure}
+
+\end{document}

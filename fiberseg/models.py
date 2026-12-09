@@ -43,6 +43,7 @@ def create_smp_model(cfg: ModelConfig):
         in_channels=cfg.in_channels,
         classes=cfg.classes,
         activation=None,
+        **{k: tuple(v) if isinstance(v, list) else v for k, v in (cfg.model_kwargs or {}).items()},
     )
 
 

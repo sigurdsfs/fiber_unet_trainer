@@ -32,12 +32,17 @@ FIELDNAMES = [
     "tol_precision", "tol_recall", "tol_f1", "cldice",
     "obj_precision", "obj_recall", "obj_f1",
     "obj_gt", "obj_found", "obj_pred", "obj_real", "obj_fragments",
+    "obj_match", "obj_split_pieces", "obj_merge", "obj_partial", "obj_phantom",
+    "obj_split_fibres", "obj_merged_fibres", "obj_count_error",
     "tp", "fp", "fn", "tn",
 ]
 
 # Fibre-level (object) detection: a fibre/object counts when at least this fraction of
 # its centreline lies inside the other mask (grown by the tolerance radius).
 OBJECT_MIN_COVERAGE = 0.5
+# Counting breakdown: a prediction lies on a labelled fibre when it covers at least this
+# share of that fibre's centreline (so an edge contact with a neighbour is not a merge).
+OBJECT_MIN_SHARE = 0.1
 _EIGHT = np.ones((3, 3), dtype=bool)
 
 # Pixel radius for the tolerance-aware metrics (tol_*). Fibers are only a few pixels
@@ -140,6 +145,17 @@ def object_metrics(pred, targ, skel_pred, skel_targ, near_pred, near_targ,
     * obj_fragments: predicted objects overlapping the found fibres; divided by obj_found
       it is the mean number of pieces a found fibre is predicted in (1.0 = unbroken).
 
+    Counting breakdown - every predicted object falls in exactly one class:
+    * obj_match        real, lies on exactly one labelled fibre, and is that fibre's only piece
+    * obj_split_pieces real, lies on one labelled fibre that has 2+ real pieces (over-count)
+    * obj_merge        real, lies on 2+ labelled fibres, e.g. touching fibres (under-count)
+    * obj_partial      not real (< min_coverage of its centreline on a fibre) but touches one
+    * obj_phantom      not real and touches no labelled fibre (scratches, particle edges)
+    Precision is unchanged by this: real = match + split pieces + merge. obj_split_fibres /
+    obj_merged_fibres count the LABELLED fibres affected; obj_count_error = obj_pred - obj_gt.
+    "Lies on" = covers at least OBJECT_MIN_SHARE of that fibre's centreline (within the
+    tolerance); a mere edge contact with a neighbouring fibre is not a merge.
+
     Limitation: touching or crossing fibres form ONE component and count as one object.
     """
     gt_labels, n_gt, cov_gt = _centreline_coverage(targ, skel_targ, near_pred)
@@ -154,6 +170,7 @@ def object_metrics(pred, targ, skel_pred, skel_targ, near_pred, near_targ,
         pieces = np.bincount(pairs // (n_pred + 1), minlength=n_gt + 1)[1:]
         fragments = int(pieces[found].sum())
 
+    counts = _count_breakdown(gt_labels, n_gt, pred_labels, n_pred, real, found, skel_targ)
     n_found, n_real = int(found.sum()), int(real.sum())
     precision = n_real / (n_pred + eps)
     recall = n_found / (n_gt + eps)
@@ -166,7 +183,88 @@ def object_metrics(pred, targ, skel_pred, skel_targ, near_pred, near_targ,
         "obj_pred": float(n_pred),
         "obj_real": float(n_real),
         "obj_fragments": float(fragments),
+        **counts,
+        "obj_count_error": float(n_pred - n_gt),
     }
+
+
+def _count_breakdown(gt_labels, n_gt, pred_labels, n_pred, real, found, skel_targ,
+                     min_share: float = OBJECT_MIN_SHARE, return_classes: bool = False):
+    """Classify predicted objects as match / split piece / merge / partial / phantom.
+
+    A predicted object LIES ON a labelled fibre when it covers (within the tolerance) at
+    least `min_share` of that fibre's centreline - a mere edge contact with a neighbouring
+    fibre does not count. It TOUCHES a fibre when any of its pixels is within tolerance.
+    """
+    out = dict.fromkeys(("obj_match", "obj_split_pieces", "obj_merge", "obj_partial",
+                         "obj_phantom", "obj_split_fibres", "obj_merged_fibres"), 0.0)
+    empty = np.zeros(n_pred, bool)
+    if n_pred == 0 or n_gt == 0:
+        out["obj_phantom"] = float(n_pred)
+        if return_classes:
+            return out, {"match": empty, "split": empty, "merge": empty, "partial": empty,
+                         "phantom": np.ones(n_pred, bool), "fibres_on": [[] for _ in range(n_pred)]}
+        return out
+    grow = 2 * int(np.ceil(DEFAULT_TOLERANCE_PX)) + 1
+    k = n_pred + 1
+
+    # Which predicted object covers which part of each labelled fibre's centreline.
+    pred_near = ndi.grey_dilation(pred_labels, size=(grow, grow))
+    g_sk, p_sk = gt_labels[skel_targ], pred_near[skel_targ]
+    sk_len = np.bincount(g_sk, minlength=n_gt + 1)[1:].astype(np.float64)
+    hit = p_sk > 0
+    codes, cnt = np.unique(g_sk[hit].astype(np.int64) * k + p_sk[hit], return_counts=True)
+    g_of, p_of = codes // k, codes % k
+    keep = cnt >= min_share * sk_len[g_of - 1]
+    g_of, p_of = g_of[keep], p_of[keep]
+    n_on = np.bincount(p_of, minlength=n_pred + 1)[1:]            # fibres each prediction lies on
+
+    single = real[p_of - 1] & (n_on[p_of - 1] == 1)
+    # Real pieces per fibre, INCLUDING pieces that also lie on another fibre (a merge), so a
+    # fibre predicted as one merge object + one separate piece still counts as split.
+    pieces = np.bincount(g_of[real[p_of - 1]], minlength=n_gt + 1)[1:]
+    merge = real & (n_on >= 2)
+    split = np.zeros(n_pred, bool)
+    split[p_of[single & (pieces[g_of - 1] >= 2)] - 1] = True
+    match = real & ~merge & ~split                                 # incl. real objects on no full fibre
+
+    gt_near = ndi.grey_dilation(gt_labels, size=(grow, grow))
+    touches = np.bincount(pred_labels[(pred_labels > 0) & (gt_near > 0)], minlength=n_pred + 1)[1:] > 0
+    out.update({
+        "obj_match": float(match.sum()),
+        "obj_split_pieces": float(split.sum()),
+        "obj_merge": float(merge.sum()),
+        "obj_partial": float((~real & touches).sum()),
+        "obj_phantom": float((~real & ~touches).sum()),
+        "obj_split_fibres": float((found & (pieces >= 2)).sum()),
+        "obj_merged_fibres": float(len(np.unique(g_of[merge[p_of - 1]]))),
+    })
+    if return_classes:
+        fibres_on = [[] for _ in range(n_pred)]
+        for p_, g_ in zip(p_of, g_of):
+            fibres_on[p_ - 1].append(int(g_))
+        return out, {"match": match, "split": split, "merge": merge, "partial": ~real & touches,
+                     "phantom": ~real & ~touches, "fibres_on": fibres_on}
+    return out
+
+
+def object_breakdown(pred: np.ndarray, targ: np.ndarray, tolerance_px: float = DEFAULT_TOLERANCE_PX,
+                     min_coverage: float = OBJECT_MIN_COVERAGE) -> dict:
+    """Everything the fibre-level metric decides, per object, for inspection/visualisation:
+    label images, centrelines, centreline coverage, found/real flags and each predicted
+    object's class (match / split / merge / partial / phantom). Same rules as compute_metrics."""
+    pred, targ = pred > 0, targ > 0
+    near_targ = _distance_to(targ) <= tolerance_px
+    near_pred = _distance_to(pred) <= tolerance_px
+    skel_pred, skel_targ = skeletonize(pred), skeletonize(targ)
+    gt_labels, n_gt, cov_gt = _centreline_coverage(targ, skel_targ, near_pred)
+    pred_labels, n_pred, cov_pred = _centreline_coverage(pred, skel_pred, near_targ)
+    found, real = cov_gt >= min_coverage, cov_pred >= min_coverage
+    counts, classes = _count_breakdown(gt_labels, n_gt, pred_labels, n_pred, real, found, skel_targ,
+                                       return_classes=True)
+    return {"gt_labels": gt_labels, "pred_labels": pred_labels, "skel_gt": skel_targ,
+            "skel_pred": skel_pred, "cov_gt": cov_gt, "cov_pred": cov_pred, "found": found,
+            "real": real, "classes": classes, "counts": counts}
 
 
 def compute_metrics(

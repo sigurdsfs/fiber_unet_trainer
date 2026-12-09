@@ -65,6 +65,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
+from scipy import ndimage as ndi
 from skimage.draw import line as draw_line
 from skimage.filters import apply_hysteresis_threshold, frangi, sato
 from skimage.graph import route_through_array
@@ -106,6 +107,57 @@ def hysteresis_threshold_mask(probability: np.ndarray, low: float, high: float) 
     if not low < high:
         raise ValueError(f"low ({low}) must be < high ({high}).")
     return apply_hysteresis_threshold(probability, low, high)
+
+
+FLOOD_GUARD_STEP = 0.05
+
+
+def flood_guarded_hysteresis(probability: np.ndarray, low: float, high: float,
+                             max_growth: float | None, step: float = FLOOD_GUARD_STEP) -> np.ndarray:
+    """Hysteresis with a flood guard.
+
+    Plain hysteresis keeps a whole `> low` region if a single pixel of it is `> high`,
+    so a broad region of middling probability touching one confident seed floods the
+    mask. Here a kept component whose area is more than `max_growth` x the area of its
+    seed pixels (`> high`) is re-thresholded on its own at a floor raised in `step`s
+    (low + step, low + 2 step, ...); each resulting sub-component is accepted as soon as
+    it no longer floods, and anything still flooding at the last floor below `high`
+    falls back to its seed pixels alone. Components that do not flood are exactly the
+    plain-hysteresis result; `max_growth=None` (or <= 0) disables the guard.
+    """
+    if not low < high:
+        raise ValueError(f"low ({low}) must be < high ({high}).")
+    if not max_growth or max_growth <= 0:
+        return apply_hysteresis_threshold(probability, low, high)
+    seed = probability > high
+    out = np.zeros(probability.shape, bool)
+    # (region mask, floor) pairs still to resolve; a region is a crop + its offset.
+    todo = [(np.ones(probability.shape, bool), (slice(None), slice(None)), low)]
+    while todo:
+        region, sl, floor = todo.pop()
+        p, s = probability[sl], seed[sl]
+        lab, n = ndi.label(region & (p > floor))   # skimage's (default) connectivity
+        if n == 0:
+            continue
+        area = np.bincount(lab.ravel(), minlength=n + 1)
+        nseed = np.bincount(lab.ravel(), weights=s.ravel(), minlength=n + 1)
+        ok = (nseed > 0) & (area <= max_growth * nseed)
+        ok[0] = False
+        out[sl] |= ok[lab]
+        flooded = np.flatnonzero((nseed > 0) & ~ok)
+        flooded = flooded[flooded > 0]
+        nxt = round(floor + step, 6)
+        boxes = ndi.find_objects(lab)
+        for k in flooded:
+            b = boxes[k - 1]
+            comp = lab[b] == k
+            y0, x0 = sl[0].start or 0, sl[1].start or 0
+            gb = (slice(y0 + b[0].start, y0 + b[0].stop), slice(x0 + b[1].start, x0 + b[1].stop))
+            if nxt < high:
+                todo.append((comp, gb, nxt))
+            else:
+                out[gb] |= comp & seed[gb]
+    return out
 
 
 # ---------------------------------------------------------------------------

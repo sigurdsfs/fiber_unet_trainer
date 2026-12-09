@@ -270,10 +270,11 @@ def binarize_prob(prob: np.ndarray, cfg: AppConfig) -> np.ndarray:
     if mode == "hysteresis":
         # Local import: fiber_gap_repair imports save_mask from this module, so importing
         # it at module load time would create a circular import.
-        from .tools.fiber_gap_repair import hysteresis_threshold_mask
+        from .tools.fiber_gap_repair import flood_guarded_hysteresis
 
-        mask = hysteresis_threshold_mask(
-            prob, cfg.inference.hysteresis_low, cfg.inference.hysteresis_high
+        mask = flood_guarded_hysteresis(
+            prob, cfg.inference.hysteresis_low, cfg.inference.hysteresis_high,
+            cfg.inference.hysteresis_max_growth,
         )
     elif mode == "ridge":
         from .tools.fiber_gap_repair import enhance_ridges

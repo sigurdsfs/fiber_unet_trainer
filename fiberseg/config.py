@@ -107,7 +107,7 @@ def _validate_inference(inf_cfg: dict[str, Any]) -> None:
             raise ValueError("inference.ridge_sigmas must all be > 0.")
 
 
-_VALID_TUNE_METRICS = {"dice", "iou", "f2", "tversky"}
+_VALID_TUNE_METRICS = {"dice", "iou", "f2", "tversky", "fibre_f1"}
 
 
 def _validate_auto_tune(train_cfg: dict[str, Any]) -> None:
@@ -119,6 +119,10 @@ def _validate_auto_tune(train_cfg: dict[str, Any]) -> None:
             f"{sorted(_VALID_THRESHOLD_MODES)}; got {modes!r}."
         )
     metric = train_cfg.get("auto_tune_metric", "dice")
+    if metric == "fibre_f1" and "ridge" in modes:
+        raise ValueError("auto_tune_metric 'fibre_f1' supports the fixed and hysteresis modes only.")
+    if any(float(g) <= 1 for g in train_cfg.get("auto_tune_flood_guard", [])):
+        raise ValueError("train.auto_tune_flood_guard values must all be > 1.")
     if metric not in _VALID_TUNE_METRICS:
         raise ValueError(
             f"train.auto_tune_metric must be one of {sorted(_VALID_TUNE_METRICS)}; got {metric!r}."
@@ -126,6 +130,8 @@ def _validate_auto_tune(train_cfg: dict[str, Any]) -> None:
 
 
 def _validate_loss(loss_cfg: dict[str, Any]) -> None:
+    if loss_cfg.get("tversky_reduction", "per_tile") not in ("per_tile", "batch"):
+        raise ValueError("train.loss.tversky_reduction must be 'per_tile' or 'batch'.")
     if float(loss_cfg.get("focal_bce_weight", 0.0)) < 0:
         raise ValueError("train.loss.focal_bce_weight must be >= 0.")
     alpha = float(loss_cfg.get("focal_bce_alpha", 0.25))
@@ -239,6 +245,9 @@ class ModelConfig:
     encoder_weights: str | None = None
     in_channels: int = 1
     classes: int = 1
+    # Extra keyword arguments for the smp architecture constructor, e.g. for DeepLabV3Plus
+    # {encoder_output_stride: 8, decoder_atrous_rates: [12, 24, 36]}. Ignored for MicroNet.
+    model_kwargs: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -249,6 +258,14 @@ class LossConfig:
     tversky_alpha: float = 0.3
     tversky_beta: float = 0.7
     focal_gamma: float = 0.75
+    # How the (focal) Tversky index is formed over a batch:
+    #   "per_tile" (default, historical): one index per tile, losses averaged. On a tile
+    #              with no fibre tp = 0, so the index is 0 whatever is predicted - the
+    #              term is a constant 1.0 with ~zero gradient on every empty tile.
+    #   "batch":   tp/fp/fn are summed over the whole batch first, one index per batch,
+    #              so false positives on empty (e.g. scratch) tiles enter the denominator
+    #              and are penalised. Validation/test metrics are unaffected.
+    tversky_reduction: str = "per_tile"
 
     # Soft-clDice topology term. When > 0, an auxiliary connectivity loss
     # (cldice_weight * (1 - soft_clDice)) is ADDED to whichever `name` loss is
@@ -349,6 +366,13 @@ class InferenceConfig:
     threshold_mode: str = "fixed"
     hysteresis_low: float = 0.3
     hysteresis_high: float = 0.7
+    # Hysteresis flood guard (tools.fiber_gap_repair.flood_guarded_hysteresis): a kept
+    # component larger than hysteresis_max_growth x its seed pixels (> hysteresis_high)
+    # is re-thresholded locally at a raised floor instead of being kept whole, so one
+    # broad middling-probability region touching a confident seed can't flood the mask.
+    # null = off (plain hysteresis). Auto-tuning picks it on validation
+    # (train.auto_tune_flood_guard) and stores it with the tuned thresholds.
+    hysteresis_max_growth: float | None = None
 
     # "ridge" mode only. ridge_device selects the enhance_ridges backend: "cuda",
     # "cpu", or null for "cuda when available". The GPU path is the same filter
@@ -446,6 +470,14 @@ class TrainConfig:
         default_factory=lambda: ["fixed", "hysteresis", "ridge"]
     )
     auto_tune_metric: str = "dice"
+    # After tuning, render this many TEST images as TP/FP/FN overlays with the tuned
+    # thresholds (worst, middle and best by tuned-hysteresis dice) and log them to MLflow
+    # under threshold_tuning/overlays. The training-time prediction images use the
+    # untuned train.threshold; these show what the deployed model produces. 0 disables.
+    auto_tune_overlays: int = 6
+    # Flood-guard candidates (inference.hysteresis_max_growth) tried on validation at the
+    # tuned hysteresis low/high; "off" is always a candidate and wins ties. [] = never guard.
+    auto_tune_flood_guard: list[float] = field(default_factory=lambda: [3.0, 5.0, 10.0, 20.0, 50.0])
 
 
 @dataclass

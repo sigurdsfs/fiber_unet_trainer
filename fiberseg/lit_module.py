@@ -78,11 +78,13 @@ def _soft_tversky_index(
     alpha: float,
     beta: float,
     eps: float = 1e-7,
+    batch: bool = False,
 ):
-    # Differentiable Tversky index used for the loss.
+    # Differentiable Tversky index used for the loss: one per tile, or (batch=True) a
+    # single index from tp/fp/fn summed over the whole batch.
     probs = torch.sigmoid(logits)
     target = target.float()
-    dims = tuple(range(1, probs.ndim))
+    dims = tuple(range(0 if batch else 1, probs.ndim))
     tp = (probs * target).sum(dim=dims)
     fp = (probs * (1.0 - target)).sum(dim=dims)
     fn = ((1.0 - probs) * target).sum(dim=dims)
@@ -185,6 +187,7 @@ class FiberSegmentationLitModule(pl.LightningModule):
             mask,
             alpha=self.train_cfg.loss.tversky_alpha,
             beta=self.train_cfg.loss.tversky_beta,
+            batch=self.train_cfg.loss.tversky_reduction == "batch",
         )
         return (1.0 - ti).mean()
 
@@ -194,6 +197,7 @@ class FiberSegmentationLitModule(pl.LightningModule):
             mask,
             alpha=self.train_cfg.loss.tversky_alpha,
             beta=self.train_cfg.loss.tversky_beta,
+            batch=self.train_cfg.loss.tversky_reduction == "batch",
         )
         return torch.pow(1.0 - ti, self.train_cfg.loss.focal_gamma).mean()
 

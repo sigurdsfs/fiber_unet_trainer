@@ -1,0 +1,135 @@
+# FULL-SIZE run of the k-fold winner (arm C: hard-negative sampling + 768/576 tiles +
+# clDice off, hysteresis threshold) on the pruned dataset (2026-10-02, 246 pairs).
+#
+# Model: UnetPlusPlus / se_resnet152 / MicroNet weights - same full-size schedule as the
+# other configs/micronet/ runs (plateau scheduler, early stopping patience 20, <= 400 epochs).
+# Recipe evidence: reports/kfold_pruned/ (resnet34 proxy, 5-fold). A proxy gain is not
+# guaranteed to transfer to this model.
+# Split: single seeded 70/15/15 split (data.seed 42) of the pruned folder - NOT one of the
+# k-fold splits and not the split of any earlier run, so compare only with runs on this
+# same config family. Single seed.
+# Batch size 6, not the 8 used elsewhere: batch 8 at 768x768 runs out of memory on the
+# 24 GB RTX A5500; 6 peaks at ~21 GB, 4 at ~15 GB (bf16-mixed, measured 2026-10-12, see
+# reports/kfold_pruned/fullsize_memory_test.txt). Run it ALONE on the GPU. If it ever
+# OOMs mid-run, drop to 4. Learning rate left at the batch-8 value.
+#
+#   ./run_training.sh -n fullsize configs/micronet/unetPlus_hardneg_patch768_nocldice_pruned.yaml
+
+mlflow:
+  tracking_uri: "http://127.0.0.1:5000"
+  experiment_name: "fiber-sem-full-pruned-2026-10-02"
+  run_name: "full hardneg+patch768+no-cldice"
+  tags:
+    arm: "full hardneg+patch768+no-cldice"
+    dataset: "pruned-2026-10-02"
+    study: "fullsize"
+
+data:
+  images_dir: "../Current Training Material - fibers only - Preproc/Pruned_2026-10-02/Images"
+  masks_dir: "../Current Training Material - fibers only - Preproc/Pruned_2026-10-02/Masks"
+  image_glob: "*.tif"
+  mask_pattern: "{stem}_mask.tif"
+  image_channels: 3
+  image_normalization: "imagenet"
+  patch_size: 768
+  stride: 576
+  batch_size: 6
+  num_workers: 16
+  seed: 42                    # fixes the 70/15/15 split
+  split:
+    train: 0.7
+    val: 0.15
+    test: 0.15
+  tile_sampling: "weighted"
+  min_foreground_fraction: 0.001       # in weighted mode: defines positive tiles
+  keep_empty_probability: 0.25         # inert under weighted sampling
+  negative_ratio: 1.0
+  negative_ratio_final: 2.0
+  negative_ratio_anneal_epochs: 10
+  hard_negative_fraction: 0.5
+  hard_negative_warmup_epochs: 8
+
+model:
+  architecture: "UnetPlusPlus"
+  encoder_name: "se_resnet152"
+  encoder_weights: "micronet"
+  in_channels: 3
+  classes: 1
+
+train:
+  max_epochs: 400
+  early_stopping:
+    patience: 20
+    min_delta: 0.0005
+  learning_rate: 0.00025
+  encoder_lr_ratio: 0.1
+  weight_decay: 0.0001
+  accelerator: "auto"
+  devices: "auto"
+  precision: "bf16-mixed"
+  threshold: 0.5
+  seed: 1
+
+  monitor_metric: "val/soft_dice"
+  monitor_mode: "max"
+
+  loss:
+    name: "bce_focal_tversky"
+    tversky_alpha: 0.4
+    tversky_beta: 0.7
+    focal_gamma: 0.75
+    cldice_weight: 0.0
+    cldice_iters: 5
+
+  scheduler:
+    name: "reduce_on_plateau"
+    patience: 5
+    factor: 0.5
+    min_lr: 0.000001
+
+  swa: false
+  swa_lr: 0.0001
+
+  matmul_precision: "medium"
+  log_every_n_steps: 10
+  val_check_interval: 1.0
+  deterministic: false
+  profiler: null
+  model_export_path: null
+
+  auto_tune_threshold: true
+  auto_tune_modes: ["fixed", "hysteresis"]
+  auto_tune_metric: "dice"
+
+inference:
+  batch_size: 6
+  tile_blend: "gaussian"
+  reflect_pad: true
+  tta: true
+  threshold_mode: "hysteresis"
+
+augmentations:
+  train:
+    - name: HorizontalFlip
+      p: 0.5
+    - name: VerticalFlip
+      p: 0.5
+    - name: RandomRotate90
+      p: 0.5
+    - name: Affine
+      scale: [0.75, 1.35]
+      translate_percent: [-0.05, 0.05]
+      rotate: [-15, 15]
+      p: 0.5
+    - name: RandomBrightnessContrast
+      brightness_limit: 0.15
+      contrast_limit: 0.15
+      p: 0.4
+    - name: GaussNoise
+      std_range: [0.02, 0.08]
+      p: 0.3
+    - name: GaussianBlur
+      blur_limit: [3, 5]
+      p: 0.2
+  val: []
+  test: []

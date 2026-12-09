@@ -1,0 +1,133 @@
+# 5-FOLD on the 2026-11-05 dataset (all 505 pairs) - arm C+batch-tversky [all], folds34
+#
+# Identical to C_all.yaml except the focal-Tversky term: tp/fp/fn are summed over the
+# whole batch before forming the index, so false positives on tiles WITHOUT fibre (the
+# hard negatives - scratches, particle edges) are penalised. With the default per-tile
+# index such a tile scores 0 regardless of prediction, a constant loss with no gradient.
+# Split over two configs only to run the 5 folds in two lanes; same arm tag.
+
+mlflow:
+  tracking_uri: "http://127.0.0.1:5000"
+  experiment_name: "proxy-r34-kfold-full-2026-11-05"
+  run_name: "C+batch-tversky [all]"
+  tags:
+    arm: "C+batch-tversky [all]"
+    dataset: "full-505 (2026-11-05)"
+    change: "arm C + Tversky index pooled over the batch (tversky_reduction: batch)"
+    study: "kfold-full-2026-11-05"
+
+data:
+  images_dir: "../Current Training Material - fibers only - Preproc/Images"
+  masks_dir: "../Current Training Material - fibers only - Preproc/Masks"
+  image_glob: "*.tif"
+  mask_pattern: "{stem}_mask.tif"
+  image_channels: 3
+  image_normalization: "imagenet"
+  patch_size: 768               # CHANGED [P] (control: 512)
+  stride: 576                   # CHANGED [P] (control: 384)
+  batch_size: 8
+  num_workers: 16
+  seed: 42                    # fixes the fold assignment - identical across arms
+  n_folds: 5
+  fold: 0                     # swept below
+  split:
+    train: 0.7
+    val: 0.15
+    test: 0.15
+  tile_sampling: "weighted"            # CHANGED [H] (control: static)
+  min_foreground_fraction: 0.001       # in weighted mode: defines positive tiles
+  keep_empty_probability: 0.25         # inert under weighted sampling
+  negative_ratio: 1.0                  # CHANGED [H]
+  negative_ratio_final: 2.0            # CHANGED [H]
+  negative_ratio_anneal_epochs: 10     # CHANGED [H]
+  hard_negative_fraction: 0.5          # CHANGED [H]
+  hard_negative_warmup_epochs: 8       # CHANGED [H]
+
+model:
+  architecture: "Unet"
+  encoder_name: "resnet34"
+  encoder_weights: "imagenet"
+  in_channels: 3
+  classes: 1
+
+train:
+  max_epochs: 80
+  early_stopping:
+    patience: 12
+    min_delta: 0.0005
+  learning_rate: 0.00025
+  encoder_lr_ratio: 0.1
+  weight_decay: 0.0001
+  accelerator: "auto"
+  devices: "auto"
+  precision: "bf16-mixed"
+  threshold: 0.5
+  seed: 1
+
+  monitor_metric: "val/soft_dice"
+  monitor_mode: "max"
+
+  loss:
+    name: "bce_focal_tversky"
+    tversky_alpha: 0.4
+    tversky_beta: 0.7
+    focal_gamma: 0.75
+    tversky_reduction: "batch"    # CHANGED (C: per_tile)
+    cldice_weight: 0.0          # CHANGED [C] (control: 0.25)
+    cldice_iters: 5
+
+  scheduler:
+    name: "reduce_on_plateau"
+    patience: 5
+    factor: 0.5
+    min_lr: 0.000001
+
+  swa: false
+  swa_lr: 0.0001
+
+  matmul_precision: "medium"
+  log_every_n_steps: 10
+  val_check_interval: 1.0
+  deterministic: false
+  profiler: null
+  model_export_path: null
+
+  auto_tune_threshold: true
+  auto_tune_modes: ["fixed", "hysteresis"]
+  auto_tune_metric: "dice"
+
+inference:
+  batch_size: 8
+  tile_blend: "gaussian"
+  reflect_pad: true
+  tta: true
+  threshold_mode: "hysteresis"
+
+augmentations:
+  train:
+    - name: HorizontalFlip
+      p: 0.5
+    - name: VerticalFlip
+      p: 0.5
+    - name: RandomRotate90
+      p: 0.5
+    - name: Affine
+      scale: [0.75, 1.35]
+      translate_percent: [-0.05, 0.05]
+      rotate: [-15, 15]
+      p: 0.5
+    - name: RandomBrightnessContrast
+      brightness_limit: 0.15
+      contrast_limit: 0.15
+      p: 0.4
+    - name: GaussNoise
+      std_range: [0.02, 0.08]
+      p: 0.3
+    - name: GaussianBlur
+      blur_limit: [3, 5]
+      p: 0.2
+  val: []
+  test: []
+
+sweep:
+  data.fold: [3, 4]

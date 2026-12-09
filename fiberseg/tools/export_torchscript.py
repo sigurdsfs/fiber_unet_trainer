@@ -8,10 +8,21 @@ find_best_threshold`, same mechanism as `predict_all.py --tune-threshold`) and e
 that value instead; a `threshold_pr_curve.png` is written alongside the model, and the
 `threshold_tuning` section of model_config.yaml records whether tuning ran and the
 stats at the chosen threshold.
+
+Validation-tuned thresholds embedded in the checkpoint (see `tuned_thresholds`) are
+applied first; `--thresholds-json` then overrides them with a `tuned_thresholds*.json`
+file (e.g. the fibre-F1-tuned `tuned_thresholds_fibre_f1.json` that sits next to a
+checkpoint). model_config.yaml records the full decision rule (`threshold_mode`, fixed
+threshold, hysteresis low/high/flood guard), the inference options (tile blending,
+reflect padding, TTA) and both preprocessing steps (per-image percentile normalisation,
+then per-channel standardisation), so the exported package can be run without this repo
+by the self-contained `run_exported_model.py`, which is copied into the output folder.
 """
 from __future__ import annotations
 
 import argparse
+import json
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -19,10 +30,27 @@ import torch
 import yaml
 
 from ..config import load_config, to_dict
-from ..dataset import _hw
+from ..dataset import _IMAGENET_MEAN_1, _IMAGENET_MEAN_3, _IMAGENET_STD_1, _IMAGENET_STD_3, _hw
 from ..lit_module import FiberSegmentationLitModule
 from ..tuned_thresholds import apply_tuned
 from .tune_threshold import find_best_threshold, plot_pr_curve
+
+
+def _channel_norm_spec(cfg, image_channels: int) -> dict[str, Any]:
+    """The per-channel standardisation `dataset._apply_channel_norm` applies to every tile."""
+    mode = cfg.data.image_normalization
+    if mode == "minmax":
+        return {"mode": "minmax", "mean": None, "std": None}
+    if mode == "imagenet":
+        if image_channels == 3:
+            mean, std = _IMAGENET_MEAN_3.tolist(), _IMAGENET_STD_3.tolist()
+        else:
+            mean, std = [float(_IMAGENET_MEAN_1)], [float(_IMAGENET_STD_1)]
+        return {"mode": "imagenet", "mean": [round(v, 6) for v in mean],
+                "std": [round(v, 6) for v in std]}
+    if mode == "dataset":
+        return {"mode": "dataset", "mean": list(cfg.data.norm_mean), "std": list(cfg.data.norm_std)}
+    raise ValueError(f"Unsupported data.image_normalization={mode!r}")
 
 
 def _make_export_config(
@@ -35,11 +63,15 @@ def _make_export_config(
     tune_metric: str | None = None,
     tune_steps: int | None = None,
     tune_stats: dict[str, float] | None = None,
+    thresholds_source: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     patch_h, patch_w = _hw(cfg.data.patch_size)
     stride_h, stride_w = _hw(cfg.data.stride or cfg.data.patch_size)
 
     image_channels = int(getattr(cfg.data, "image_channels", cfg.model.in_channels))
+    channel_norm = _channel_norm_spec(cfg, image_channels)
+    inf = cfg.inference
+    max_growth = inf.hysteresis_max_growth
 
     return {
         "format": "torchscript",
@@ -56,7 +88,21 @@ def _make_export_config(
         "inference": {
             "patch_size": [patch_h, patch_w],
             "stride": [stride_h, stride_w],
+            # Decision rule (see predict_tiles.binarize_prob). "fixed": prob > threshold.
+            # "hysteresis": keep connected regions of prob > hysteresis_low that contain a
+            # pixel > hysteresis_high; with hysteresis_max_growth set, a region larger than
+            # that many times its seed pixels is re-thresholded locally (flood guard, see
+            # tools.fiber_gap_repair.flood_guarded_hysteresis).
+            "threshold_mode": inf.threshold_mode,
             "threshold": float(cfg.train.threshold),
+            "hysteresis_low": float(inf.hysteresis_low),
+            "hysteresis_high": float(inf.hysteresis_high),
+            "hysteresis_max_growth": None if max_growth is None else float(max_growth),
+            "thresholds_source": thresholds_source,
+            # Tiled inference (see predict_tiles.predict_prob).
+            "tile_blend": inf.tile_blend,
+            "reflect_pad": bool(inf.reflect_pad),
+            "tta": bool(inf.tta),
             "image_channels": image_channels,
             "input_channels": image_channels,
             "input_range": [0.0, 1.0],
@@ -68,11 +114,15 @@ def _make_export_config(
         "normalization": {
             "kind": "percentile_per_image",
             "percentiles": [1.0, 99.5],
+            "channel_norm": channel_norm,
             "description": (
                 "Match training preprocessing. For the full source image (before "
                 "tiling): convert to float32, replace NaN/inf, normalize using the "
                 "1.0 and 99.5 percentiles, then clip to [0, 1]. Tiles must be cropped "
-                "from this already-normalized image, not normalized individually."
+                "from this already-normalized image, not normalized individually. "
+                "Each tile is then replicated to image_channels channels and, per "
+                "channel, standardised as (x - channel_norm.mean) / channel_norm.std "
+                "(skipped when channel_norm.mode is minmax)."
             ),
         },
         "threshold_tuning": {
@@ -98,6 +148,8 @@ def export_torchscript(
     tune_split: str = "val",
     tune_metric: str = "dice",
     tune_steps: int = 99,
+    thresholds_json: str | Path | None = None,
+    fold: int | None = None,
 ) -> None:
     config_path = Path(config_path)
     checkpoint_path = Path(checkpoint_path)
@@ -115,6 +167,10 @@ def export_torchscript(
     config_out_path = out_dir / "model_config.yaml"
 
     cfg = load_config(config_path)
+    if fold is not None:
+        # A k-fold config sweeps data.fold; record the fold this checkpoint was trained on.
+        cfg.data.fold = int(fold)
+        cfg.sweep = {}
     device = torch.device(device_name)
 
     lit_model = FiberSegmentationLitModule.load_from_checkpoint(
@@ -124,8 +180,21 @@ def export_torchscript(
         map_location=device,
     )
     applied = apply_tuned(cfg, lit_model.tuned_thresholds)
+    thresholds_source: dict[str, Any] = {"source": "config"}
     if applied:
         print("Using validation-tuned thresholds from checkpoint: " + "; ".join(applied))
+        tuned = lit_model.tuned_thresholds
+        thresholds_source = {"source": "checkpoint", "metric": tuned.get("metric"),
+                             "split": tuned.get("split")}
+    if thresholds_json is not None:
+        with open(thresholds_json, encoding="utf-8") as f:
+            tuned = json.load(f)
+        applied = apply_tuned(cfg, tuned)
+        if not applied:
+            raise ValueError(f"No tuned modes found in {thresholds_json}")
+        print(f"Using thresholds from {thresholds_json}: " + "; ".join(applied))
+        thresholds_source = {"source": Path(thresholds_json).name, "metric": tuned.get("metric"),
+                             "split": tuned.get("split")}
 
     lit_model.eval()
     lit_model.to(device)
@@ -177,18 +246,31 @@ def export_torchscript(
         tune_metric=tune_metric,
         tune_steps=tune_steps,
         tune_stats=tune_stats,
+        thresholds_source=thresholds_source,
     )
 
     with open(config_out_path, "w", encoding="utf-8") as f:
         yaml.safe_dump(export_config, f, sort_keys=False)
 
+    # The images this model was trained/validated/tested on, if the run recorded them.
+    split_files = checkpoint_path.parent / "split_files.json"
+    if split_files.exists():
+        shutil.copy2(split_files, out_dir / "split_files.json")
+    # Standalone runner (no fiberseg imports), so the folder works without this repo.
+    runner = Path(__file__).with_name("run_exported_model.py")
+    shutil.copy2(runner, out_dir / runner.name)
+
     if verify:
         loaded = torch.jit.load(str(model_path), map_location=device)
         loaded.eval()
 
+        # Random input (zeros would hide most errors) and a batch of 2, since tiled
+        # inference feeds batches while the trace used a batch of 1.
+        gen = torch.Generator().manual_seed(0)
+        check = torch.randn(2, *example.shape[1:], generator=gen).to(device)
         with torch.no_grad():
-            original_out = model(example)
-            exported_out = loaded(example)
+            original_out = model(check)
+            exported_out = loaded(check)
 
         max_abs_diff = float((original_out - exported_out).abs().max().cpu())
         print(f"Verification max abs diff: {max_abs_diff:.8f}")
@@ -259,6 +341,20 @@ def main() -> None:
         help="Thresholds tried in (0,1) when --tune-threshold is set (default: 99).",
     )
 
+    parser.add_argument(
+        "--thresholds-json",
+        default=None,
+        help="tuned_thresholds*.json whose modes override the thresholds embedded in the "
+        "checkpoint (e.g. tuned_thresholds_fibre_f1.json).",
+    )
+    parser.add_argument(
+        "--fold",
+        type=int,
+        default=None,
+        help="For a k-fold config: the fold this checkpoint was trained for (sets data.fold "
+        "and drops the sweep section in the recorded config).",
+    )
+
     args = parser.parse_args()
 
     export_torchscript(
@@ -272,6 +368,8 @@ def main() -> None:
         tune_split=args.tune_split,
         tune_metric=args.tune_metric,
         tune_steps=args.tune_steps,
+        thresholds_json=args.thresholds_json,
+        fold=args.fold,
     )
 
 

@@ -50,7 +50,9 @@ HYST_HIGHS = np.round(np.arange(0.05, 0.9951, 0.005), 4)
 REFERENCE_MODE = "fixed-untuned"
 REPORT_METRICS = ["dice", "precision", "recall", "iou", "tol_f1", "cldice",
                   "obj_f1", "obj_precision", "obj_recall", "obj_false_per_image",
-                  "obj_pieces_per_fibre"]
+                  "obj_pieces_per_fibre", "obj_phantom_per_image", "obj_partial_per_image",
+                  "obj_split_rate", "obj_merge_rate", "obj_count_error_per_image",
+                  "obj_abs_count_error_per_image"]
 
 
 def _ridge_response(prob: np.ndarray, cfg) -> np.ndarray:
@@ -75,15 +77,142 @@ def _split_images(cfg, split: str, model, device):
         yield pair.image_path.name, prob, _read_gray(pair.mask_path) > 0
 
 
+def _keeping(images, kept: list):
+    """Pass (name, prob, gt) through, keeping a float16 copy for the flood-guard step."""
+    for name, prob, gt in images:
+        kept.append((name, prob.astype(np.float16), gt))
+        yield name, prob, gt
+
+
+FLOOD_GUARD_F1_TOLERANCE = 0.005
+
+
+def tune_flood_guard(cfg, kept: list, hyst: dict, metric: str) -> dict:
+    """Pick inference.hysteresis_max_growth at the tuned hysteresis low/high.
+
+    Every candidate in `cfg.train.auto_tune_flood_guard` plus "off" is scored on the kept
+    validation maps (pooled). For a pixel metric the best score wins. Fibre F1 is blind
+    to floods (a flood is one object that still covers its fibre), so for `fibre_f1`
+    the guard is chosen by DICE among the candidates whose fibre F1 is within
+    FLOOD_GUARD_F1_TOLERANCE of the best. "off" wins ties.
+    Returns {"chosen": g or None, "scores": {key: metric}, "dice": {key: dice}}.
+    """
+    from .fiber_gap_repair import flood_guarded_hysteresis
+    from .tune_fibre_f1 import fibre_f1_from_counts, gt_parts, mask_counts
+
+    cands = [None, *sorted({float(g) for g in cfg.train.auto_tune_flood_guard})]
+    key = lambda g: "off" if g is None else f"{g:g}"           # noqa: E731
+    acc = {g: dict.fromkeys(("found", "pred", "real", "gt", "tp", "fp", "fn"), 0.0) for g in cands}
+    for i, (name, prob16, gt) in enumerate(kept, start=1):
+        prob = prob16.astype(np.float32)
+        g_parts = gt_parts(gt) if metric == "fibre_f1" else None
+        done = []      # (mask, counts) already scored for this image
+        for g in cands:
+            mask = flood_guarded_hysteresis(prob, hyst["low"], hyst["high"], g)
+            c = next((c for m, c in done if np.array_equal(m, mask)), None)
+            if c is None:
+                tp = float(np.sum(mask & gt))
+                c = {"tp": tp, "fp": float(mask.sum()) - tp, "fn": float(gt.sum()) - tp}
+                if metric == "fibre_f1":
+                    c.update(mask_counts(mask, g_parts))
+                done.append((mask, c))
+            for k, v in c.items():
+                acc[g][k] += v
+        if i % 20 == 0:
+            print(f"  [flood guard {i}/{len(kept)}]", flush=True)
+    a_, b_ = cfg.train.loss.tversky_alpha, cfg.train.loss.tversky_beta
+    px = {key(g): metrics_from_counts(np.array(a["tp"]), np.array(a["fp"]), np.array(a["fn"]), a_, b_)
+          for g, a in acc.items()}
+    dice = {k: float(m["dice"]) for k, m in px.items()}
+    if metric == "fibre_f1":
+        scores = {key(g): float(fibre_f1_from_counts(np.array(a["found"]), np.array(a["pred"]),
+                                                     np.array(a["real"]), a["gt"])["fibre_f1"])
+                  for g, a in acc.items()}
+        ok = [g for g in cands if scores[key(g)] >= max(scores.values()) - FLOOD_GUARD_F1_TOLERANCE]
+        best = max(ok, key=lambda g: (dice[key(g)], g is None))
+    else:
+        scores = {k: float(m[metric]) for k, m in px.items()}
+        best = max(cands, key=lambda g: (scores[key(g)], g is None))
+    print("  flood guard on val (" + metric + " / dice): "
+          + ", ".join(f"{k}={scores[k]:.4f}/{dice[k]:.4f}" for k in scores)
+          + f" -> {'off' if best is None else f'{best:g}x'}", flush=True)
+    return {"chosen": best, "scores": scores, "dice": dice}
+
+
+def tune_modes_fibre_f1(cfg, model, device, modes, *, split: str = "val", images=None) -> dict:
+    """Tune fixed/hysteresis to maximise pooled FIBRE F1 on `split` (tune_fibre_f1 grid).
+
+    The fixed threshold is searched on the grid's diagonal (low = high); hysteresis on the
+    cells with high > low. Pixel metrics at the chosen values are reported alongside."""
+    from .tune_fibre_f1 import HIGHS, LOWS, fibre_f1_from_counts, object_counts_grid
+
+    L, H = len(LOWS), len(HIGHS)
+    obj = {k: np.zeros((L, H)) for k in ("found", "pred", "real")}
+    pix = [np.zeros((L, H)) for _ in range(3)]
+    n_gt = 0.0
+    for _, prob, fiber in images if images is not None else _split_images(cfg, split, model, device):
+        g = object_counts_grid(prob, fiber, LOWS, HIGHS)
+        for k in obj:
+            obj[k] += np.where(g[k] >= 0, g[k], 0.0)
+        n_gt += g["gt"]
+        tp, fp, fn = hysteresis_counts(prob, fiber, LOWS, HIGHS)
+        diag = np.isclose(LOWS[:, None], HIGHS[None, :])
+        fixed_tp, fixed_fp, fixed_fn = _counts_at(prob, fiber, LOWS)    # exact for high == low
+        for arr, fixed in zip((tp, fp, fn), (fixed_tp, fixed_fp, fixed_fn)):
+            arr[diag] = np.broadcast_to(fixed[:, None], arr.shape)[diag]
+        for a_, c_ in zip(pix, (tp, fp, fn)):
+            a_ += c_
+    valid = HIGHS[None, :] >= LOWS[:, None]
+    for k in obj:
+        obj[k] = np.where(valid, obj[k], -1.0)
+    f = fibre_f1_from_counts(obj["found"], obj["pred"], obj["real"], n_gt)
+    px = metrics_from_counts(*pix, cfg.train.loss.tversky_alpha, cfg.train.loss.tversky_beta)
+    diag = np.isclose(LOWS[:, None], HIGHS[None, :])
+    params, val_stats = {}, {}
+    for mode in modes:
+        cells = diag if mode == "fixed" else valid & ~diag
+        score = np.where(cells, f["fibre_f1"], -np.inf)
+        li, hi = np.unravel_index(int(np.argmax(score)), score.shape)
+        params[mode] = ({"threshold": float(LOWS[li])} if mode == "fixed"
+                        else {"low": float(LOWS[li]), "high": float(HIGHS[hi])})
+        val_stats[mode] = {**{k: float(v[li, hi]) for k, v in px.items()},
+                           **{k: float(v[li, hi]) for k, v in f.items()}}
+    return {"modes": params, "val": val_stats}
+
+
 def tune_modes(cfg, model, device, modes, *, metric: str = "dice", split: str = "val") -> dict:
-    """Tune every mode in `modes` on `split`; returns {"modes": params, "val": stats}."""
+    """Tune every mode in `modes` on `split`; returns {"modes": params, "val": stats}.
+
+    With hysteresis among the modes and `train.auto_tune_flood_guard` non-empty, the flood
+    guard is then picked at the tuned low/high (tune_flood_guard) and stored as
+    modes.hysteresis.max_growth, its candidate scores under "flood_guard"."""
+    images = _split_images(cfg, split, model, device)
+    kept = [] if ("hysteresis" in modes and cfg.train.auto_tune_flood_guard) else None
+    if kept is not None:
+        images = _keeping(images, kept)
+    if metric == "fibre_f1":
+        out = tune_modes_fibre_f1(cfg, model, device, modes, split=split, images=images)
+    else:
+        out = _tune_modes_pixel(cfg, modes, metric, images)
+    if "hysteresis" in modes:
+        out["modes"]["hysteresis"]["max_growth"] = None
+    if kept:
+        fg = tune_flood_guard(cfg, kept, out["modes"]["hysteresis"], metric)
+        out["modes"]["hysteresis"]["max_growth"] = fg["chosen"]
+        out["flood_guard"] = fg
+        # The hysteresis val score of record is the one with the chosen guard.
+        out["val"]["hysteresis"][metric] = fg["scores"]["off" if fg["chosen"] is None else f"{fg['chosen']:g}"]
+    return out
+
+
+def _tune_modes_pixel(cfg, modes, metric, images) -> dict:
     grid = _threshold_grid(FIXED_STEPS)
     acc = {}
     for mode in modes:
         shape = (len(HYST_LOWS), len(HYST_HIGHS)) if mode == "hysteresis" else grid.shape
         acc[mode] = [np.zeros(shape) for _ in range(3)]
 
-    for _, prob, fiber in _split_images(cfg, split, model, device):
+    for _, prob, fiber in images:
         for mode in modes:
             if mode == "fixed":
                 counts = _counts_at(prob, fiber, grid)
@@ -130,6 +259,7 @@ def _mode_cfg(cfg, mode: str, params: dict):
         c.train.threshold = p["threshold"]
     elif mode == "hysteresis":
         c.inference.hysteresis_low, c.inference.hysteresis_high = p["low"], p["high"]
+        c.inference.hysteresis_max_growth = p.get("max_growth")
     else:
         c.inference.ridge_threshold = p["ridge_threshold"]
     return c
@@ -175,7 +305,102 @@ def pooled_object_stats(df: pd.DataFrame) -> dict:
         "obj_f1": 2 * p * r / (p + r + eps),
         "obj_false_per_image": (pred - real) / max(len(df), 1),
         "obj_pieces_per_fibre": float(df["obj_fragments"].sum()) / (found + eps),
+        **({
+            "obj_phantom_per_image": float(df["obj_phantom"].sum()) / max(len(df), 1),
+            "obj_partial_per_image": float(df["obj_partial"].sum()) / max(len(df), 1),
+            "obj_split_rate": float(df["obj_split_fibres"].sum()) / (found + eps),
+            "obj_merge_rate": float(df["obj_merged_fibres"].sum()) / (gt + eps),
+            "obj_count_error_per_image": float(df["obj_count_error"].mean()),
+            "obj_abs_count_error_per_image": float(df["obj_count_error"].abs().mean()),
+        } if "obj_phantom" in df else {}),
     }
+
+
+def pick_overlay_images(frames: dict, n: int) -> list[str]:
+    """Test images to render: worst, middle and best by tuned-hysteresis dice (or the first
+    tuned mode present), roughly n // 3 of each, without duplicates."""
+    if n <= 0:
+        return []
+    key = "hysteresis" if "hysteresis" in frames else next(m for m in frames if m != REFERENCE_MODE)
+    order = frames[key].sort_values("dice").image.tolist()
+    k = max(1, n // 3)
+    mid = len(order) // 2
+    picks = order[:k] + order[max(0, mid - k // 2): mid - k // 2 + k] + order[-k:]
+    return list(dict.fromkeys(picks))[:n]
+
+
+def _legend(width: int, modes: list, colors: dict) -> np.ndarray:
+    """White strip explaining the overlay colours and which panel is which mode."""
+    import cv2
+
+    bar = np.full((70, width, 3), 255, np.uint8)
+    x = 10
+    for key, text in (("tp", "fibre found (true positive)"),
+                      ("fp", "predicted fibre not in label (false positive)"),
+                      ("fn", "labelled fibre missed (false negative)")):
+        cv2.rectangle(bar, (x, 10), (x + 24, 30), colors[key], -1)
+        cv2.putText(bar, text, (x + 32, 27), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (20, 20, 20), 1, cv2.LINE_AA)
+        x += 32 + 11 * len(text) + 40
+    names = {"fixed": "single tuned threshold", "image": "image (no overlay)",
+             "hysteresis": "tuned hysteresis", "ridge": "tuned ridge"}
+    pos = {1: ["only"], 2: ["left", "right"], 3: ["left", "middle", "right"]}.get(
+        len(modes), [f"panel {i + 1}" for i in range(len(modes))])
+    panels = "   |   ".join(f"{i}: {names.get(m, m)}" for i, m in zip(pos, modes))
+    cv2.putText(bar, f"Panels - {panels}  (thresholds tuned on the validation split)", (10, 58),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (20, 20, 20), 1, cv2.LINE_AA)
+    return bar
+
+
+def render_overlays(cfg, model, device, params: dict, frames: dict, out_dir, n: int) -> list:
+    """TP/FP/FN overlays of selected test images, one panel per tuned mode, side by side."""
+    import cv2
+
+    from .error_overlays import _COLORS_BGR, render_overlay
+
+    names = pick_overlay_images(frames, n)
+    if not names:
+        return []
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pairs = {p.image_path.name: p for p in find_pairs(cfg.data) if p.split == "test"}
+    modes = [m for m in ("fixed", "hysteresis", "ridge") if m in params]
+    # Layout: fixed | plain image | hysteresis (| ridge), so the image sits between the two
+    # threshold rules it is compared against.
+    layout = [m for m in ("fixed",) if m in modes] + ["image"] + [m for m in modes if m != "fixed"]
+    key = "hysteresis" if "hysteresis" in frames else modes[0]
+    dice_of = frames[key].set_index("image").dice
+    files = []
+    for rank, name in enumerate(names, start=1):
+        p = pairs[name]
+        raw = _read_gray(p.image_path)
+        prob = predict_prob(_normalize_image(raw), model, cfg, device)
+        gt = _read_gray(p.mask_path) > 0
+        panels = []
+        for mode in layout:
+            if mode == "image":
+                none = np.zeros_like(gt)
+                panels.append(render_overlay(raw, none, none, 1600, f"{name}  (image, no overlay)"))
+                continue
+            mc = _mode_cfg(cfg, mode, params)
+            pred = binarize_prob(prob, mc)
+            m = compute_metrics(pred, gt)
+            desc = ", ".join(f"{k}={v:.3f}" for k, v in params[mode].items() if isinstance(v, float))
+            cap = (f"{mode} ({desc}) | dice {m['dice']:.3f} P {m['precision']:.2f} R {m['recall']:.2f} "
+                   f"| fibres {int(m['obj_pred'])} pred / {int(m['obj_gt'])} true, {int(m['obj_phantom'])} phantom")
+            panels.append(render_overlay(raw, gt, pred, 1600, cap))
+        h = max(x.shape[0] for x in panels)
+        panels = [np.pad(x, ((0, h - x.shape[0]), (0, 0), (0, 0)), constant_values=255) for x in panels]
+        dst = out_dir / f"{rank:02d}_dice{dice_of[name]:.2f}_{Path(name).stem}.jpg"
+        gap = np.full((h, 40, 3), 255, np.uint8)            # white strip between the panels
+        row = [panels[0]]
+        for x in panels[1:]:
+            row += [gap, x]
+        img = np.hstack(row)
+        cv2.imwrite(str(dst), np.vstack([_legend(img.shape[1], layout, _COLORS_BGR), img]),
+                    [cv2.IMWRITE_JPEG_QUALITY, 88])
+        files.append(dst)
+    print(f"Wrote {len(files)} tuned-threshold overlays to {out_dir} (green TP, red FP, blue FN)")
+    return files
 
 
 def embed_in_checkpoint(checkpoint: str | Path, tuned: dict) -> None:
@@ -193,7 +418,7 @@ def _log_to_mlflow(client, run_id: str, tuned: dict, files: list[Path]) -> None:
         for k, v in p.items():
             if k in ("ridge_method", "ridge_sigmas"):
                 continue
-            client.log_param(run_id, f"tuned.{mode}.{k}", round(float(v), 4))
+            client.log_param(run_id, f"tuned.{mode}.{k}", "off" if v is None else round(float(v), 4))
     for phase in ("val", "test"):
         for mode, stats in tuned.get(phase, {}).items():
             for k, v in stats.items():
@@ -224,6 +449,8 @@ def auto_tune_checkpoint(cfg, checkpoint, out_dir, *, client=None, run_id=None) 
         tuned = tune_modes(cfg, model, device, modes, metric=metric)
         print("Scoring tuned thresholds on test...")
         frames, test_stats = evaluate_modes(cfg, model, device, tuned["modes"])
+        overlay_files = render_overlays(cfg, model, device, tuned["modes"], frames,
+                                        out_dir / "overlays", cfg.train.auto_tune_overlays)
     finally:
         del model
         if torch.cuda.is_available():
@@ -251,6 +478,8 @@ def auto_tune_checkpoint(cfg, checkpoint, out_dir, *, client=None, run_id=None) 
     embed_in_checkpoint(checkpoint, tuned)
     if client is not None and run_id is not None:
         _log_to_mlflow(client, run_id, tuned, files)
+        if overlay_files:
+            client.log_artifacts(run_id, str(out_dir / "overlays"), artifact_path="threshold_tuning/overlays")
 
     _print_summary(tuned, metric)
     return tuned

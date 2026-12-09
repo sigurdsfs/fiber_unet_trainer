@@ -10,7 +10,7 @@ lit_module, predict_tiles and the tools can all import it without cycles.
 Stored format (version 1):
     {"version": 1, "split": "val", "metric": "dice",
      "modes": {"fixed": {"threshold": t},
-               "hysteresis": {"low": l, "high": h},
+               "hysteresis": {"low": l, "high": h, "max_growth": g or null (flood guard)},
                "ridge": {"ridge_threshold": r, "ridge_method": m, "ridge_sigmas": [...]}},
      "val": {mode: stats}, "test": {mode: stats}}
 """
@@ -37,9 +37,14 @@ def apply_tuned(cfg, tuned: dict | None) -> list[str]:
     if "hysteresis" in modes:
         cfg.inference.hysteresis_low = float(modes["hysteresis"]["low"])
         cfg.inference.hysteresis_high = float(modes["hysteresis"]["high"])
+        # Checkpoints tuned before the flood guard existed carry no key: plain hysteresis,
+        # exactly what they were tuned with.
+        g = modes["hysteresis"].get("max_growth")
+        cfg.inference.hysteresis_max_growth = float(g) if g else None
         applied.append(
             f"hysteresis low={cfg.inference.hysteresis_low:.3f} "
-            f"high={cfg.inference.hysteresis_high:.3f}"
+            f"high={cfg.inference.hysteresis_high:.3f} "
+            f"flood guard={'off' if not g else f'{float(g):g}x'}"
         )
     if "ridge" in modes:
         r = modes["ridge"]

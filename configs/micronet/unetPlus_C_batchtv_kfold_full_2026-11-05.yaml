@@ -1,0 +1,139 @@
+# FULL-SIZE 5-FOLD of arm C+batch-tversky on the 2026-11-05 dataset (all 505 pairs).
+#
+# Same recipe AND the same 5-fold split as the proxy arm "C+batch-tversky [all]"
+# (configs/proxy/kfold_full_2026-11-05/C_batchtv_all_folds*.yaml: same folder, data.seed 42,
+# n_folds 5), so every fold compares image by image with its proxy fold. Changes vs proxy:
+#   model     UnetPlusPlus / se_resnet152 / MicroNet weights (proxy: Unet / resnet34 / imagenet)
+#   schedule  the full-size one: <= 400 epochs, early-stopping patience 20 (proxy: 80 / 12)
+#   batch     6 (batch 8 at 768x768 OOMs on the 24 GB A5500; 6 peaks ~21 GB) - run ALONE
+#   tuning    thresholds tuned for FIBRE F1 + hysteresis flood guard (proxy: dice, no guard)
+# Expect ~2-4 days per fold (the pruned full-size run: 26 h for 65 epochs on half the data).
+#
+#   ./run_training.sh -n fullsize_kfold configs/micronet/unetPlus_C_batchtv_kfold_full_2026-11-05.yaml
+
+mlflow:
+  tracking_uri: "http://127.0.0.1:5000"
+  experiment_name: "fullsize-kfold-full-2026-11-05"
+  run_name: "full C+batch-tversky [all]"
+  tags:
+    arm: "full C+batch-tversky [all]"
+    dataset: "full-505 (2026-11-05)"
+    change: "UNet++ se_resnet152 MicroNet, full-size schedule; recipe of proxy arm C+batch-tversky [all]"
+    study: "fullsize-kfold-full-2026-11-05"
+
+data:
+  images_dir: "../Current Training Material - fibers only - Preproc/Images"
+  masks_dir: "../Current Training Material - fibers only - Preproc/Masks"
+  image_glob: "*.tif"
+  mask_pattern: "{stem}_mask.tif"
+  image_channels: 3
+  image_normalization: "imagenet"
+  patch_size: 768             
+  stride: 576                 
+  batch_size: 6
+  num_workers: 16
+  seed: 42                    # fixes the fold assignment - identical across arms
+  n_folds: 5
+  fold: 0                     # swept below
+  split:
+    train: 0.7
+    val: 0.15
+    test: 0.15
+  tile_sampling: "weighted"
+  min_foreground_fraction: 0.001       # in weighted mode: defines positive tiles
+  keep_empty_probability: 0.25         # inert under weighted sampling
+  negative_ratio: 1.0
+  negative_ratio_final: 2.0
+  negative_ratio_anneal_epochs: 10
+  hard_negative_fraction: 0.5
+  hard_negative_warmup_epochs: 8
+
+model:
+  architecture: "UnetPlusPlus"
+  encoder_name: "se_resnet152"
+  encoder_weights: "micronet"
+  in_channels: 3
+  classes: 1
+
+train:
+  max_epochs: 400
+  early_stopping:
+    patience: 20
+    min_delta: 0.0005
+  learning_rate: 0.00025
+  encoder_lr_ratio: 0.1
+  weight_decay: 0.0001
+  accelerator: "auto"
+  devices: "auto"
+  precision: "bf16-mixed"
+  threshold: 0.5
+  seed: 1
+
+  monitor_metric: "val/soft_dice"
+  monitor_mode: "max"
+
+  loss:
+    name: "bce_focal_tversky"
+    tversky_alpha: 0.4
+    tversky_beta: 0.7
+    focal_gamma: 0.75
+    tversky_reduction: "batch"
+    cldice_weight: 0.0
+    cldice_iters: 5
+
+  scheduler:
+    name: "reduce_on_plateau"
+    patience: 5
+    factor: 0.5
+    min_lr: 0.000001
+
+  swa: false
+  swa_lr: 0.0001
+
+  matmul_precision: "medium"
+  log_every_n_steps: 10
+  val_check_interval: 1.0
+  deterministic: false
+  profiler: null
+  model_export_path: null
+
+  auto_tune_threshold: true
+  auto_tune_modes: ["fixed", "hysteresis"]
+  auto_tune_metric: "fibre_f1"
+  auto_tune_flood_guard: [3.0, 5.0, 10.0, 20.0, 50.0]
+
+inference:
+  batch_size: 6
+  tile_blend: "gaussian"
+  reflect_pad: true
+  tta: true
+  threshold_mode: "hysteresis"
+
+augmentations:
+  train:
+    - name: HorizontalFlip
+      p: 0.5
+    - name: VerticalFlip
+      p: 0.5
+    - name: RandomRotate90
+      p: 0.5
+    - name: Affine
+      scale: [0.75, 1.35]
+      translate_percent: [-0.05, 0.05]
+      rotate: [-15, 15]
+      p: 0.5
+    - name: RandomBrightnessContrast
+      brightness_limit: 0.15
+      contrast_limit: 0.15
+      p: 0.4
+    - name: GaussNoise
+      std_range: [0.02, 0.08]
+      p: 0.3
+    - name: GaussianBlur
+      blur_limit: [3, 5]
+      p: 0.2
+  val: []
+  test: []
+
+sweep:
+  data.fold: [0, 1, 2, 3, 4]
